@@ -79,7 +79,7 @@ export default function PrivacyPage() {
             are screened before they become visible to others.
           </li>
           <li className={li}><strong>Stripe</strong> — payment processing.</li>
-          <li className={li}><strong>Resend</strong> — transactional email (invites and notifications).</li>
+          <li className={li}><strong>Postmark</strong> — transactional email (sign-in codes, invites and notifications).</li>
           <li className={li}>
             <strong>Zoom</strong> — hosting live table reads; <strong>YouTube (Google)</strong> —
             publishing recordings of live reads you take part in.
