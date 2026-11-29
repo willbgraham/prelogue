@@ -47,6 +47,12 @@ export default function PrivacyPage() {
             <strong>Payments.</strong> When you unlock a script, payment is processed by Stripe. We do not
             see or store your full card details.
           </li>
+          <li className={li}>
+            <strong>How you found us.</strong> The site that linked you here and any campaign tag on the
+            link you followed (for example, which advert it was). Your browser keeps this note, and if you
+            sign up it is saved with your new account, so we can tell which adverts and links bring people
+            to Prelogue. We keep it to ourselves.
+          </li>
         </ul>
 
         <h2 className={h2}>How we use your information</h2>

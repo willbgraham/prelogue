@@ -3,6 +3,7 @@ import { Roboto_Slab, Courier_Prime } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
 import { SiteFooter } from "@/components/SiteFooter";
 import { MetaPixel } from "@/components/MetaPixel";
+import { Arrival } from "@/components/Arrival";
 import "./globals.css";
 
 const robotoSlab = Roboto_Slab({
@@ -36,6 +37,7 @@ export default function RootLayout({
         <SiteFooter />
         <Analytics />
         <MetaPixel />
+        <Arrival />
       </body>
     </html>
   );

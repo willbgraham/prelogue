@@ -5,6 +5,27 @@ import { getBrowserClient } from "@/lib/supabase/client";
 import { trackOnceOnNextPage } from "@/lib/analytics";
 import { canReceiveMail, suggestEmail } from "@/lib/emailTypo";
 import { safeNext, sendCodeMessage, verifyMessage, type AuthFailure } from "@/lib/signIn";
+import { signUpSource, type Source } from "@/lib/arrival";
+
+/**
+ * Where this visitor came from, to go with the request for a code. The auth
+ * service keeps it on an account it creates and ignores it for one that
+ * exists, so it is sent every time. Never allowed to get in the way of
+ * signing in: if it can't be worked out, nothing is sent.
+ */
+function sourceData(next: string): { src?: Source } {
+  try {
+    let store: Storage | null = null;
+    try {
+      store = window.localStorage;
+    } catch {
+      store = null;
+    }
+    return { src: signUpSource(store, window.location.href, document.referrer, next, new Date()) };
+  } catch {
+    return {};
+  }
+}
 
 const INCOMPLETE_ADDRESS =
   "That email address looks incomplete: the part after the @ needs an ending, such as .com. Check it and try again.";
@@ -111,7 +132,7 @@ export default function SignInPage() {
     try {
       const { error } = await getBrowserClient().auth.signInWithOtp({
         email: address,
-        options: { shouldCreateUser: true },
+        options: { shouldCreateUser: true, data: sourceData(next) },
       });
       failure = error;
     } catch {
