@@ -735,6 +735,8 @@ Deno.serve(async (req) => {
         grid: parsed?.grid ?? null,
         // Lines taken out as running heads or feet ("MY TITLE • 12" on every page).
         runningHeads: parsed?.runningHeads ?? 0,
+        // Lines left out from before the script starts (a title page, a cast list).
+        frontMatter: parsed?.frontMatter?.rows ?? 0,
         totalLines: lines.length,
         scenes: parsed?.scenes.length ?? 0,
         totalElements: parsed?.totalElements ?? 0,
@@ -879,6 +881,7 @@ Deno.serve(async (req) => {
       scenes: parsed.scenes.length,
       elements: parsed.totalElements,
       running_heads: parsed.runningHeads ?? 0,
+      front_matter: parsed.frontMatter?.rows ?? 0,
       dialogue: parsed.counts.dialogue,
       characters: topChars.length,
       character_names: topChars.map((c) => c.name),

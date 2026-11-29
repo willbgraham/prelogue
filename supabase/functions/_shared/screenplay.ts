@@ -627,6 +627,183 @@ export function readsAsScript(scenes: ParsedScene[]): boolean {
   return speeches >= 5 && speeches * 6 >= speeches + narration;
 }
 
+// ---- What comes before the script --------------------------------------------
+//
+// A title page is not part of a read. A screenplay read by its layout leaves
+// its own out by position (classifyGeometric), unless the title sits where a
+// character's name would, when it and the lines under it come through. A play,
+// or a script typed in Word or Google Docs, has no such positions at all: its
+// title, byline, copyright line, notes and cast list were all narration. One
+// play's read opened with four and a half minutes of them. Its writer pressed
+// Play, was read the title page, and left.
+//
+// Nothing here guesses. Only a line that is unmistakably front matter counts
+// as a sign of it: a byline or a credit for the source, a copyright line,
+// contact details or the last line of an address, a draft or registration
+// line, the heading of a page of notes, a cast list under its heading. The read starts after the LAST such line, and everything above
+// that line goes with it (the title, an address, a paragraph of notes between
+// two signs). What follows the last sign stays, whatever it is: a setting,
+// an opening stage direction, "ACT ONE". A document with no such line reads
+// exactly as it did; so does everything from the first scene heading, and
+// from the first speech, in every document.
+
+/** How far down a title page, its notes and a cast list are looked for. */
+const FRONT_ROWS = 60;
+const FRONT_CHARS = 6000;
+
+// "by", "Written by", "A play by", "Book and lyrics by": the start of a byline.
+const BYLINE_LEAD_RE =
+  /^(?:(?:(?:written|adapted|devised|created|translated|conceived|composed|directed|edited)(?:\s+(?:and|&)\s+[a-z]+)?|(?:an?\s+)?(?:new\s+)?(?:original\s+)?(?:play|screenplay|teleplay|musical|comedy|drama|farce|tragedy|pilot|film|script|story|adaptation|book(?:\s+(?:and|&)\s+lyrics)?|music(?:\s+(?:and|&)\s+lyrics)?|lyrics|words))\s+)?by\b\s*:?\s*/i;
+// What a byline ends with: names, and nothing but names ("Jo Smith & Zoë van der Kowałska").
+// A word in capitals or with a capital, or one of the little words names are joined by.
+const NAMES_RE = /^\p{Lu}[\p{L}\p{M}\d.'’-]*(?:,?\s+(?:\p{Lu}[\p{L}\p{M}\d.'’-]*|&|\p{Ll}{1,3}|della))*\.?$/u;
+const NAME_JOIN_RE = /^(?:&|and|with|\+)$/i;
+const COPYRIGHT_RE = /©|\(c\)\s*(?:19|20)\d{2}|\bcopyright\b|\ball rights reserved\b/i;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/;
+const PHONE_RE = /(?:^|[^\d])(?:\+?\d{1,2}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)/;
+const WEB_RE = /\b(?:https?:\/\/|www\.)\S+/i;
+// "First Draft", "Draft 3 – March 2024", "Revised draft: 3/12/24". Not "Draft beer on tap."
+const DRAFT_RE =
+  /^(?:(?:first|second|third|fourth|fifth|final|revised|working|rehearsal|production|shooting|reading|current|latest|white|blue|pink|yellow|green)\s+)?(?:draft|revision|rewrite|polish)(?:\s*(?:#|no\.?|number)?\s*\d+\b.*|\s*[:–—(-].*|\s+(?:of|dated?)\b.*|,.*)?$/i;
+// "WGAw Registered #1234567", "Registration no. 1234567". Not "Maeve registered 3 complaints."
+const REGISTRATION_RE = /\bWGA(?:[we]|\s+(?:east|west))?\b|^regist(?:ered|ration)\b.{0,40}\d/i;
+// "February 3, 2026 Rehearsal Draft", "3/12/2026 reading script": a dated line that names itself a draft.
+const DATED_DRAFT_RE = /\b(?:19|20)\d{2}\b.*\b(?:draft|revision|rewrite|version|script)\s*\.?$/i;
+// The last line of a postal address: "Portland, ME 04101", "London SW1A 1AA", "Toronto, ON M5V 2T6".
+const POSTCODE_RE =
+  /,\s*[A-Z]{2}\.?\s+\d{5}(?:-\d{4})?\s*$|\b[A-Z]{1,2}\d[A-Z\d]?\s+\d[A-Z]{2}\s*$|\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\s*$/;
+// A credit for the work a script comes from: "Based on the novel by …", "Adapted from “Persuasion”".
+// Not "Based on a true story", which is a card in the film itself.
+const SOURCE_CREDIT_RE =
+  /^(?:based\s+(?:up)?on|adapted\s+from|inspired\s+by|from)\s+(?:(?:the|a|an)\s+(?:[\p{L}'’-]+\s+){0,2}(?:novel|novella|play|book|film|screenplay|memoir|poem|musical|opera|series|characters?|works?|writings?|life|article|comic|short\s+story|graphic\s+novel|radio\s+play)\b|[“"‘'])/iu;
+// The heading of a cast list, alone on its line or leading it ("CHARACTERS: …", "Cast (in order of appearance)").
+const CAST_HEADING_RE =
+  /^(?:the\s+)?(?:characters?|cast|cast\s+of\s+characters|cast\s+list|list\s+of\s+characters|character\s+(?:list|breakdown|descriptions?)|dramatis\s+person(?:ae|æ)|persons\s+of\s+the\s+play|people\s+of\s+the\s+play|players|roles)\s*(?:[:(–—-].*)?$/i;
+// The heading of a page that is about the script, not in it. Always the whole line.
+const NOTES_HEADING_RE =
+  /^(?:(?:an?|the)\s+)?(?:(?:author|playwright|writer|director|composer|translator|editor)(?:['’]s)?\s+|production\s+|casting\s+|staging\s+|performance\s+|program(?:me)?\s+|historical\s+|general\s+)?(?:notes?(?:\s+(?:on|about|for|to)\s+.{1,50})?|production\s+history|performance\s+history|synopsis|logline|acknowledge?ments|dedication|contents|table\s+of\s+contents|running\s+time|doubling|special\s+thanks|foreword|preface|introduction|about\s+the\s+(?:play|author|playwright|writer|show|script|musical))\s*:?$/i;
+
+const isNames = (t: string) => t.length <= 60 && NAMES_RE.test(t) && t.split(/\s+/).length <= 8;
+
+/** "by", or "by" and then names only. Not "By the window." */
+function byline(t: string): "names" | "dangling" | null {
+  if (t.length > 90) return null;
+  const lead = t.match(BYLINE_LEAD_RE);
+  if (!lead) return null;
+  const rest = t.slice(lead[0].length).trim();
+  if (!rest) return "dangling";
+  return isNames(rest) ? "names" : null;
+}
+
+/** Does the line name, as a word of its own, someone who speaks in the script? */
+function namesSomeone(upper: string, speakers: string[]): boolean {
+  for (const name of speakers) {
+    if (name.length < 3) continue;
+    for (let at = upper.indexOf(name); at >= 0; at = upper.indexOf(name, at + 1)) {
+      const before = at === 0 ? "" : upper[at - 1];
+      const after = upper[at + name.length] ?? "";
+      if (!/[A-Z0-9]/.test(before) && !/[A-Z0-9]/.test(after)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Is this line an entry in a cast list? Either it begins with a name the
+ * script speaks under, one the list hasn't had yet, and goes on with anything
+ * but a sentence about them ("MAEVE, a nurse", "Maeve Doyle – thirties"; not
+ * "MAEVE sits at the table."). Or it is a line in capitals that names someone
+ * who speaks ("THE DOYLE SISTERS: MAEVE AND ANN").
+ */
+function castEntry(t: string, speakers: string[], had: Set<string>): boolean {
+  if (t.length > 160) return false;
+  const upper = t.toUpperCase();
+  for (const name of speakers) {
+    if (name.length < 2 || !upper.startsWith(name)) continue;
+    const after = t.slice(name.length);
+    if (/^[A-Za-z0-9]/.test(after)) continue; // a longer word that starts the same way
+    if (/^\s+[a-z]/.test(after)) break; // a sentence about them
+    if (had.has(name)) break; // their second line is not another entry
+    had.add(name);
+    return true;
+  }
+  const letters = t.replace(/[^A-Za-z]/g, "");
+  const capitals = letters.replace(/[^A-Z]/g, "");
+  return letters.length >= 3 && capitals.length >= letters.length * 0.8 && namesSomeone(upper, speakers);
+}
+
+/**
+ * How many lines at the top of a script are front matter: none, unless one of
+ * them is unmistakably that (see above); otherwise all of them down to the
+ * last such line. Looked for only before the first scene heading and before
+ * the first speech, and only so far down. `scenes` holds the classified lines
+ * before runs are joined; `speakers` is everyone who speaks, in capitals.
+ *
+ * `byLayout`: the document was read by its layout, which leaves a title page
+ * out by position. One only comes through when its title sat where a
+ * character's name would and was taken for one. So there, nothing is looked
+ * for unless the opening starts with a name nobody then speaks under; an
+ * opening that starts with narration is the film's own, whatever it mentions.
+ */
+export function frontMatterRows(scenes: ParsedScene[], speakers: string[], byLayout = false): number {
+  const opening = scenes[0];
+  if (!opening || opening.heading || speakers.length === 0) return 0;
+  const els = opening.elements;
+  if (byLayout && !(els[0]?.type === "character" && els[1]?.type !== "dialogue" && els[1]?.type !== "parenthetical")) return 0;
+  // The script is certainly under way at its first speech.
+  let end = els.findIndex(
+    (el, i) =>
+      el.type === "dialogue" ||
+      el.type === "parenthetical" ||
+      (el.type === "character" && (els[i + 1]?.type === "dialogue" || els[i + 1]?.type === "parenthetical"))
+  );
+  if (end < 0) end = els.length;
+  let limit = 0;
+  for (let chars = 0; limit < end && limit < FRONT_ROWS; limit++) {
+    chars += els[limit].text.length;
+    if (chars > FRONT_CHARS) break;
+  }
+  const names = [...speakers].sort((a, b) => b.length - a.length);
+  const row = (i: number) => els[i].text.trim();
+
+  let last = -1;
+  for (let i = 0; i < limit; i++) {
+    const t = row(i);
+    const by = byline(t);
+    if (by) {
+      last = Math.max(last, i);
+      if (by === "dangling" && i + 1 < limit && isNames(row(i + 1))) {
+        // "Written by" / "Jo Smith" / "&" / "Al Jones", each on its own line.
+        let j = i + 1;
+        while (j + 2 < limit && NAME_JOIN_RE.test(row(j + 1)) && isNames(row(j + 2))) j += 2;
+        last = Math.max(last, j);
+      }
+    } else if (
+      (t.length <= 200 && COPYRIGHT_RE.test(t)) ||
+      // Contact details stand alone on a title page; a sentence that mentions a web address is the story's.
+      (t.length <= 60 && t.split(/\s+/).length <= 6 && (EMAIL_RE.test(t) || PHONE_RE.test(t) || WEB_RE.test(t))) ||
+      (t.length <= 120 && SOURCE_CREDIT_RE.test(t)) ||
+      (t.length <= 80 && (DRAFT_RE.test(t) || REGISTRATION_RE.test(t) || NOTES_HEADING_RE.test(t) || POSTCODE_RE.test(t))) ||
+      (t.length <= 60 && DATED_DRAFT_RE.test(t))
+    ) {
+      last = Math.max(last, i);
+    } else if (t.length <= 120 && CAST_HEADING_RE.test(t)) {
+      // The list under it: entries, with up to two other lines between any two
+      // of them (a sub-heading, a note on doubling).
+      let endOfList = i;
+      const had = new Set<string>();
+      for (let j = i + 1, misses = 0; j < limit && misses < 3; j++) {
+        if (castEntry(row(j), names, had)) {
+          endOfList = j;
+          misses = 0;
+        } else misses++;
+      }
+      last = Math.max(last, endOfList);
+    }
+  }
+  return last + 1;
+}
+
 /** Letters, digits and punctuation on a set of lines — whitespace doesn't count. */
 export function inkChars(lines: Line[]): number {
   let n = 0;
@@ -825,6 +1002,12 @@ export interface ParseResult {
   mode: "geometric" | "legacy" | "text" | "paragraphs";
   /** Lines taken out as running heads or feet before reading (see dropRunningHeads). */
   runningHeads?: number;
+  /**
+   * Lines left out from before the script starts: a title page, notes, a cast
+   * list (see frontMatterRows). `cues` is how many of them had been taken for
+   * a character's name. Unset when nothing was left out.
+   */
+  frontMatter?: { rows: number; cues: number };
   grid: IndentGrid | null;
   scenes: ParsedScene[];
   /** Every speaking character, most lines first. */
@@ -851,7 +1034,11 @@ export function parseLines(all: Line[]): ParseResult {
   // with next to nobody speaking, is the document read a second way, as its
   // paragraphs, and that reading kept only if people speak in it. A script
   // that reads as one today is never read differently.
-  const silent = result.counts.dialogue < 5 || result.counts.dialogue * 4 < result.counts.character;
+  // (Names counted as the lines were classified: a title that was taken for a
+  // name and then left out as front matter still counts here, so that leaving
+  // it out never changes which way a document is read.)
+  const cues = result.counts.character + (result.frontMatter?.cues ?? 0);
+  const silent = result.counts.dialogue < 5 || result.counts.dialogue * 4 < cues;
   if (silent) {
     const paragraphs = paragraphLines(lines);
     if (paragraphs) {
@@ -891,6 +1078,16 @@ function assemble(mode: ParseResult["mode"], grid: IndentGrid | null, scenes: Pa
         text: el.text,
       });
     }
+  }
+
+  // What comes before the script is left out of it: a title page, a cast list
+  // (see frontMatterRows). Done on the lines as classified, before runs are
+  // joined, and never past the first speech.
+  const front = frontMatterRows(scenes, Object.keys(charLineCount).map((name) => name.toUpperCase()), mode === "geometric");
+  let frontCues = 0;
+  if (front > 0) {
+    frontCues = scenes[0].elements.slice(0, front).filter((el) => el.type === "character").length;
+    scenes[0].elements = scenes[0].elements.slice(front);
   }
 
   // Merge consecutive same-speaker lines into one chunk so the narrator (and
@@ -933,5 +1130,7 @@ function assemble(mode: ParseResult["mode"], grid: IndentGrid | null, scenes: Pa
       line_count: count,
     }));
 
-  return { mode, grid, scenes, characters, totalElements, counts };
+  const result: ParseResult = { mode, grid, scenes, characters, totalElements, counts };
+  if (front > 0) result.frontMatter = { rows: front, cues: frontCues };
+  return result;
 }
