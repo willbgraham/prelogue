@@ -49,6 +49,66 @@ export interface ParsedCharacter {
 }
 export type IndentGrid = { actionX: number; dialogueX: number; cueX: number; tol: number };
 
+// Where a line sits in its document, and where the row made from it does: the
+// page (pages with text, counted from 1) and how far in from the left margin.
+// Kept beside the lines and rows, never in them: what is stored and what the
+// page reader sends are exactly what they were. Only a document whose line
+// spacing was recorded has pages to count (not a paste, not a scan); see
+// numberPages. What it is for: the rest of a title page (restOfTitlePage).
+const PAGE_OF_LINE = new WeakMap<Line, number>();
+const PLACE_OF_ROW = new WeakMap<SceneElement, { page: number; inset: number }>();
+
+/**
+ * Number a document's pages on its lines. A page's first line with ink is the
+ * one with no distance to a line above it (Line.gap), and that is the only way
+ * to tell from the lines alone: a blank line can be a gap within a page.
+ */
+function numberPages(lines: Line[]): void {
+  if (!lines.some((l) => typeof l.gap === "number")) return; // no spacing recorded
+  let page = 0;
+  for (const l of lines) {
+    if (l.text.trim() && typeof l.gap !== "number") page++;
+    if (page) PAGE_OF_LINE.set(l, page);
+  }
+}
+
+/** The left margin text is set at: the leftmost position a fair share of the lines start from. */
+function leftMargin(lines: Line[]): number {
+  const tally = new Map<number, number>();
+  let n = 0;
+  for (const l of lines) {
+    const t = l.text.trim();
+    if (!t || ARTIFACT_RE.test(t)) continue;
+    const x = Math.round(l.x / 4) * 4;
+    tally.set(x, (tally.get(x) ?? 0) + 1);
+    n++;
+  }
+  const floor = Math.max(3, n * 0.02);
+  const common = [...tally.entries()].filter(([, count]) => count >= floor).map(([x]) => x);
+  return common.length ? Math.min(...common) : n ? Math.min(...tally.keys()) : 0;
+}
+
+/**
+ * For a classifier: remembers where each row it makes came from. Call it at
+ * the start of each line's turn and once after the last line; the rows added
+ * since the call before belong to the line before.
+ */
+function rowPlacer(lines: Line[]): (current: ParsedScene, i: number) => void {
+  const paged = lines.some((l) => PAGE_OF_LINE.has(l));
+  const margin = paged ? leftMargin(lines) : 0;
+  let scene: ParsedScene | null = null;
+  let from = 0;
+  let place: { page: number; inset: number } | null = null;
+  return (current, i) => {
+    if (!paged) return;
+    if (scene && place) for (let k = from; k < scene.elements.length; k++) PLACE_OF_ROW.set(scene.elements[k], place);
+    scene = current;
+    from = current.elements.length;
+    const page = i < lines.length ? PAGE_OF_LINE.get(lines[i]) : undefined;
+    place = page ? { page, inset: lines[i].x - margin } : null;
+  };
+}
+
 const HEADING_RE = /^(INT\.|EXT\.|INT\.\/EXT\.|I\/E\.)/;
 const TRANSITION_RE = /^(CUT TO|FADE|SMASH|DISSOLVE|MATCH CUT|HARD CUT|BACK TO|TITLE)/;
 // Page numbers ("12." / "12") and continuation markers — layout artifacts, never content.
@@ -466,7 +526,9 @@ export function classifyPlainText(lines: Line[]): ParsedScene[] {
   let speaker: string | null = null;
   let owed = 0; // paragraph style: paragraphs of speech still due to this speaker
 
+  const placed = rowPlacer(lines);
   for (let i = 0; i < rows.length; i++) {
+    placed(current, i);
     const t = rows[i];
     if (!t) {
       if (blockStyle) speaker = null; // a blank line ends the speech
@@ -525,6 +587,7 @@ export function classifyPlainText(lines: Line[]): ParsedScene[] {
     }
     current.elements.push({ type: "action", text: t });
   }
+  placed(current, rows.length);
   return scenes;
 }
 
@@ -577,10 +640,14 @@ export function paragraphLines(lines: Line[]): Line[] | null {
   const whole = /^[(\[].*[)\]]$/; // "(She exits.)", "[Lights down.]"
   const opensSpeech = /^[A-Z][A-Za-z0-9 .'’&#-]{0,30}(?:\s*\(.{1,24}\))?:\s+\S/;
   const out: Line[] = [];
-  let cur: { text: string; x: number; lastX: number; last: string } | null = null;
+  let cur: { text: string; x: number; lastX: number; last: string; page?: number } | null = null;
   let topOfPage = true;
   const close = () => {
-    if (cur) out.push({ text: cur.text, x: cur.x });
+    if (cur) {
+      const paragraph: Line = { text: cur.text, x: cur.x };
+      if (cur.page) PAGE_OF_LINE.set(paragraph, cur.page); // where it starts
+      out.push(paragraph);
+    }
     cur = null;
   };
   for (const l of lines) {
@@ -600,7 +667,7 @@ export function paragraphLines(lines: Line[]): Line[] | null {
       cur.last = t;
     } else {
       close();
-      cur = { text: t, x: l.x, lastX: l.x, last: t };
+      cur = { text: t, x: l.x, lastX: l.x, last: t, page: PAGE_OF_LINE.get(l) };
     }
     topOfPage = false;
   }
@@ -801,7 +868,69 @@ export function frontMatterRows(scenes: ParsedScene[], speakers: string[], byLay
       last = Math.max(last, endOfList);
     }
   }
-  return last + 1;
+  return (last >= 0 ? restOfTitlePage(scenes, last, end) : last) + 1;
+}
+
+// The rest of a title page. A title page holds more than the lines that give
+// it away: the date of the draft, "Shooting Script", a notice at its foot. By
+// their wording none of those can be told from a line of the script (a date
+// opens many a first scene), so the signs above leave them in, and a read
+// that had lost its title and byline still opened "March 3, 2026. Second
+// revision. Not for circulation." What can be told is the page: where the
+// last sign sits on a page with little on it, on which nobody speaks, the
+// script starts on the next page. Then the short lines that follow the sign
+// on that page, set in from the margin the way a title page is set, go too.
+//
+// At the margin, where a script's own first words would stand, only a short
+// line that is not a sentence goes (the name, company and street of a contact
+// block: "Harbour Pictures", "12 Quay Road").
+//
+// Left in, as before: a sentence or a paragraph at the margin (an opening
+// under the title), a stage direction in brackets, a line that says where the
+// script starts or is set ("ACT ONE", "SETTING: …"), anything on a page where
+// someone speaks or that runs long, and every document whose pages can't be
+// counted (a paste, a scan). The rule stops at the first such line and takes
+// nothing after it.
+const TITLE_PAGE_CHARS = 600; // all the page holds; a page of script runs to 1,500 and more
+const TITLE_PAGE_LINE = 120; // one of its lines
+const TITLE_PAGE_INSET = 36; // half an inch in from the margin: centred, or set to the right
+const TITLE_PAGE_NAME = 60; // a line of a contact block
+const ENDS_A_SENTENCE_RE = /[.!?…]["”’')\]]*$/;
+const SCRIPT_STARTS_RE =
+  /^(?:act|scene|prologue|epilogue|overture|part|episode|chapter|setting|set|time|place|scene\s*:|at rise|lights up|curtain|fade in|teaser|cold open|int\.|ext\.)(?![a-z])/i;
+const WHOLE_DIRECTION_RE = /^[(\[].*[)\]]$/;
+
+function restOfTitlePage(scenes: ParsedScene[], last: number, end: number): number {
+  const els = scenes[0].elements;
+  const sign = PLACE_OF_ROW.get(els[last]);
+  if (!sign) return last;
+  // Everything the page holds, and the first row past it.
+  let chars = 0;
+  for (let i = 0; i <= last; i++) if (PLACE_OF_ROW.get(els[i])?.page === sign.page) chars += els[i].text.length;
+  let next = last + 1;
+  for (; next < end; next++) {
+    const place = PLACE_OF_ROW.get(els[next]);
+    if (!place) return last;
+    if (place.page !== sign.page) break;
+    chars += els[next].text.length;
+  }
+  // Nobody speaks on it and no scene starts on it: the next row of the read,
+  // whether the first speech, more of the opening or the first row under a
+  // scene heading, is on a later page.
+  let following: SceneElement | undefined = els[next];
+  for (let s = 1; !following && s < scenes.length; s++) following = scenes[s].elements[0];
+  const after = following ? PLACE_OF_ROW.get(following) : undefined;
+  if (!after || after.page <= sign.page || chars > TITLE_PAGE_CHARS) return last;
+  // The lines after the sign, as far as they are a title page's.
+  let rest = last;
+  for (let i = last + 1; i < next; i++) {
+    const t = els[i].text.trim();
+    const place = PLACE_OF_ROW.get(els[i])!;
+    if (t.length > TITLE_PAGE_LINE || SCRIPT_STARTS_RE.test(t) || WHOLE_DIRECTION_RE.test(t)) break;
+    if (place.inset < TITLE_PAGE_INSET && (t.length > TITLE_PAGE_NAME || ENDS_A_SENTENCE_RE.test(t))) break;
+    rest = i;
+  }
+  return rest;
 }
 
 /** Letters, digits and punctuation on a set of lines — whitespace doesn't count. */
@@ -862,7 +991,9 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[
     return l.x >= cueX - tol && CUE_RE.test(t) && t.length <= 40 && !CUE_EXCLUDE_RE.test(t);
   });
 
+  const placed = rowPlacer(lines);
   for (let i = 0; i < lines.length; i++) {
+    placed(current, i);
     const raw = lines[i];
     const line = raw.text.trim();
     if (!line) continue;
@@ -909,6 +1040,7 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[
     currentChar = null;
     current.elements.push({ type: "action", text: clean });
   }
+  placed(current, lines.length);
   return scenes;
 }
 
@@ -943,7 +1075,9 @@ export function classifyLegacy(lines: Line[]): ParsedScene[] {
   let inDialogue = false;
   let dialogueCount = 0;
 
+  const placed = rowPlacer(lines);
   for (let i = 0; i < texts.length; i++) {
+    placed(current, i);
     const line = texts[i].trim();
 
     if (HEADING_RE.test(line)) {
@@ -994,6 +1128,7 @@ export function classifyLegacy(lines: Line[]): ParsedScene[] {
 
     current.elements.push({ type: "action", text: line });
   }
+  placed(current, texts.length);
   return scenes;
 }
 
@@ -1018,6 +1153,8 @@ export interface ParseResult {
 
 /** Classify a whole document's lines into the shape stored in scripts.parsed_json. */
 export function parseLines(all: Line[]): ParseResult {
+  // Which page each line is on, noted before any line is taken out.
+  numberPages(all);
   // What the pages carry that isn't script comes out first.
   const { lines, dropped } = dropRunningHeads(all);
   // Prefer indent-aware classification (standard screenplay format encodes
