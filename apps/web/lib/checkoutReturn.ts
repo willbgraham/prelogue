@@ -8,16 +8,20 @@
 // voices he had chosen stayed behind on the first copy. Now a plan checkout
 // returns to the script, and the script is unlocked with the plan on arrival.
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isActiveStatus, isPlanId, planCredits } from "./shared/plans";
+import { hasLivePlan, isActiveStatus, isPlanId, planCredits, type PlanId } from "./shared/plans";
 import { refusalBody } from "./shared/voiceCues";
 
 /** A script id as it travels in a link. Nothing else is ever put into a return address. */
 const SCRIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** A script id out of something a link carried, or nothing if it is not one. */
+export function scriptIdFrom(value: unknown): string | null {
+  return typeof value === "string" && SCRIPT_ID.test(value) ? value.toLowerCase() : null;
+}
+
 /** The script a visitor came to the plans from (`?script=<id>`), if the link names one. */
 export function scriptFromSearch(search: string | null | undefined): string | null {
-  const id = new URLSearchParams(search ?? "").get("script");
-  return id && SCRIPT_ID.test(id) ? id.toLowerCase() : null;
+  return scriptIdFrom(new URLSearchParams(search ?? "").get("script"));
 }
 
 /** The plans page, remembering the script the visitor was on. */
@@ -30,8 +34,11 @@ export function pricingHref(scriptId?: string | null): string {
  * is theirs, else the script they uploaded last that is still locked (a writer
  * who reached the plans from the menu). None if they have no script to open.
  * A lookup that fails is the same as none: it must never stop a checkout.
+ *
+ * The plans page sizes itself to this same script (lib/planSizing.ts), so what
+ * a writer is told a plan covers is the script they will land back on.
  */
-async function scriptToReturnTo(
+export async function scriptToReturnTo(
   client: SupabaseClient,
   userId: string,
   carried: string | null
@@ -62,11 +69,21 @@ async function scriptToReturnTo(
 export type PlanCheckoutStart =
   | { kind: "sign-in"; href: string }
   | { kind: "checkout"; href: string; scriptId: string | null }
+  /** They are on a plan already: nothing is started (see below). */
+  | { kind: "has-plan"; plan: PlanId }
   | { kind: "error"; message: string };
 
 /**
  * Start a plan's checkout. The payment page returns to the writer's script
  * (`/script/<id>?subscribed=1`) when there is one, to billing when there isn't.
+ *
+ * Not for someone who is on a plan already. The checkout makes whatever it is
+ * asked for, so "Choose Pro" pressed by a Growth subscriber would start a
+ * second subscription beside the first, and both would be charged every month.
+ * The plans page does not offer them the button, but a page can be stale (open
+ * in another tab since before they subscribed), so the writer's own row is
+ * read here, on the press. If it can't be read, nothing is started: not
+ * knowing is not a reason to risk charging someone twice.
  */
 export async function startPlanCheckout(
   client: SupabaseClient,
@@ -79,6 +96,22 @@ export async function startPlanCheckout(
   if (!user) {
     return { kind: "sign-in", href: `/sign-in?next=${encodeURIComponent(pricingHref(carried))}` };
   }
+  let me: { plan: string | null; plan_status: string | null } | null = null;
+  try {
+    const { data: row, error: rowError } = await client
+      .from("users")
+      .select("plan, plan_status")
+      .eq("id", user.id)
+      .maybeSingle();
+    if (rowError) throw rowError;
+    me = (row as { plan: string | null; plan_status: string | null } | null) ?? null;
+  } catch {
+    return {
+      kind: "error",
+      message: "We couldn't check your account just now, so nothing was started. Try again in a moment.",
+    };
+  }
+  if (me && hasLivePlan(me.plan, me.plan_status)) return { kind: "has-plan", plan: me.plan as PlanId };
   const scriptId = await scriptToReturnTo(client, user.id, carried);
   const { data, error } = await client.functions.invoke("create-checkout-session", {
     body: {

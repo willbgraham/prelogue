@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { getBrowserClient } from "@/lib/supabase/client";
 import {
+  CREDITS_IN_PAGES,
   PLANS,
   TOPUPS,
   TOPUP_ORDER,
@@ -185,9 +186,8 @@ export default function BillingPage() {
           </div>
         )}
         <p className="mt-3 text-sm text-taupe">
-          1 credit voices about 1,000 characters of speech. A 10-page short costs roughly 7
-          credits, a 100-page feature about 85. Replays, edits and re-listening are always free —
-          you only spend when new audio is generated.
+          1 credit voices about 1,000 characters of speech, and {CREDITS_IN_PAGES}. Replays,
+          edits and re-listening are always free — you only spend when new audio is generated.
         </p>
       </div>
 
@@ -244,11 +244,14 @@ export default function BillingPage() {
             >
               {portalBusy ? "Opening…" : "Manage billing"}
             </button>
+            {/* Not "Change plan": the plans page shows a subscriber how each plan stands against their
+                script, but switching is not something it does (choosing another plan there would
+                start a second subscription, so it is not offered). */}
             <Link
               href="/pricing"
               className="rounded-lg border border-tan px-5 py-2.5 text-sm font-medium text-taupe hover:bg-elevated"
             >
-              Change plan
+              Compare plans
             </Link>
           </div>
         </div>

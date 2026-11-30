@@ -1,7 +1,10 @@
 // Subscription tiers, metered in CREDITS.
 //
-// 1 credit = 1,000 characters of generated speech. Measured on real scripts:
-// a 10-page short ≈ 7 credits, a 33-page script ≈ 32, a 105-page feature ≈ 88.
+// 1 credit = 1,000 characters of generated speech. Measured on the scripts on
+// file (Nov 2026, 52 of them): a full read takes about one credit a page at
+// every length (the middle script of each length band: 0.93 to 1.03), and
+// between 0.4 and 1.9 a page depending on how much of the page is description.
+// The middle feature of 90 to 115 pages takes 104.
 //
 // Credits meter GENERATION, not unlocks — re-casting a script costs the same as
 // the first pass, so this is what actually bounds cost. Grants are sized so
@@ -132,6 +135,29 @@ export const planLabel = (plan: string | null | undefined): string =>
 
 export const isActiveStatus = (status: string | null | undefined): boolean =>
   status === "active" || status === "trialing";
+
+/**
+ * Is there a subscription on this account that has not ended? Wider than
+ * "active": a subscription whose payment is late, or which is paused, is still
+ * a subscription, and offering its holder "Choose a plan" would start a second
+ * one beside it (nothing downstream stops that: the checkout makes whatever it
+ * is asked for). One that has ended is written back as the free plan, and one
+ * whose first payment never completed is no subscription yet.
+ */
+const LIVE_PLAN_STATUSES = ["active", "trialing", "past_due", "unpaid", "paused"];
+export const hasLivePlan = (
+  plan: string | null | undefined,
+  status: string | null | undefined
+): boolean => isPlanId(plan) && typeof status === "string" && LIVE_PLAN_STATUSES.includes(status);
+
+/**
+ * What credits come to in pages, for a visitor with no script to count yet.
+ * One sentence, one place: the plans page and the billing page both said "a
+ * 100-page feature about 85", which is what a lean one takes; the middle one
+ * takes 104.
+ */
+export const CREDITS_IN_PAGES =
+  "a full read takes about one credit a page: a 10-page short roughly 10 credits, a 100-page feature about 100, and more when the pages are heavy with description";
 
 export const dollars = (cents: number) => `$${Math.round(cents / 100)}`;
 

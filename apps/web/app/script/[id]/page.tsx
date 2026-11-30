@@ -21,6 +21,7 @@ import { InvitedToRead } from "@/components/InvitedToRead";
 import { WriterCTA } from "@/components/WriterCTA";
 import { UnreadableScript } from "@/components/UnreadableScript";
 import { buildRows } from "@/lib/shared";
+import { spokenOf } from "@/lib/spoken";
 import { canListen } from "@/lib/listenable";
 import type { Script, Character } from "@/lib/shared";
 import { labelOf, LISTING_STATUSES, FORMATS, AGE_RATINGS } from "@/lib/constants";
@@ -221,8 +222,7 @@ export default async function ScriptPage({
   const readable = rows.length > 0;
   // What is read aloud: for the export card's time estimates, and for the
   // credits the unlock card quotes.
-  const spokenLines = rows.length;
-  const spokenChars = rows.reduce((n, r) => n + r.text.replace(/\s+/g, " ").trim().length, 0);
+  const { lines: spokenLines, chars: spokenChars } = spokenOf(s.parsed_json);
   // Is there anything here this viewer can hear? A public script whose read the
   // writer never unlocked has none for a visitor, unless an actor has recorded
   // lines for it (asked only then: the visitor sees approved reads only).

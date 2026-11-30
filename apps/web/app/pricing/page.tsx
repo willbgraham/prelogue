@@ -1,8 +1,22 @@
 import Link from "next/link";
 import type { Metadata } from "next";
+import { createClient } from "@/lib/supabase/server";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SubscribeButton } from "@/components/SubscribeButton";
-import { PLANS, PLAN_ORDER, PLAN_FEATURES, PLANS_FROM, UNLOCK_PRICE, VOICE_COUNT, dollars } from "@/lib/shared/plans";
+import { ManagePlanButton } from "@/components/ManagePlanButton";
+import { scriptIdFrom } from "@/lib/checkoutReturn";
+import { UNLOCK_THIS, balanceLine, fitLine, planFits, unlockLine, verdict } from "@/lib/planFit";
+import { plansViewer, type PlansViewer } from "@/lib/planSizing";
+import {
+  CREDITS_IN_PAGES,
+  PLANS,
+  PLAN_ORDER,
+  PLAN_FEATURES,
+  PLANS_FROM,
+  UNLOCK_PRICE,
+  VOICE_COUNT,
+  dollars,
+} from "@/lib/shared/plans";
 
 export const metadata: Metadata = {
   title: "Pricing - Prelogue Studio",
@@ -19,7 +33,39 @@ const FREE = [
   "Record your own reads as an actor by webcam",
 ];
 
-export default function Pricing() {
+/**
+ * The writer looking at the page, if someone is signed in: the plan they are
+ * on, and the script the page sizes itself to (lib/planSizing.ts). A visitor,
+ * or anything that can't be read, gets the page as it is for everyone.
+ */
+async function viewerOf(asked: { [key: string]: string | string[] | undefined }): Promise<PlansViewer | null> {
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return null;
+    return await plansViewer(supabase, user.id, scriptIdFrom(asked.script));
+  } catch {
+    return null;
+  }
+}
+
+export default async function Pricing({
+  searchParams,
+}: {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}) {
+  const viewer = await viewerOf(await searchParams);
+  const script = viewer?.script ?? null;
+  // The plan they are on. For them "Choose" would start a second subscription
+  // beside the first, so their cards offer something else (see below).
+  const onPlan = viewer?.plan ?? null;
+  const fits = script ? planFits(script.read) : null;
+  // The one-time unlock is for a script that is still locked, and for a writer
+  // whose plan does not already include unlocking.
+  const toUnlock = script && !script.unlocked && !onPlan ? script : null;
+
   return (
     <main className="mx-auto w-full max-w-6xl px-6 py-10">
       <SiteHeader />
@@ -35,21 +81,76 @@ export default function Pricing() {
         </p>
       </section>
 
+      {/* What THIS writer's script takes, before they pay for anything. */}
+      {script && (
+        <section className="mt-8 rounded-2xl border border-tan bg-elevated p-6" data-sized-script>
+          <div className="font-mono text-xs uppercase tracking-wider text-brick">Sized for your script</div>
+          <p className="mt-2 break-words font-slab text-xl">
+            {script.title ?? "Your script"}
+            {script.pages ? (
+              <span className="text-base font-normal text-muted">{` · ${script.pages} pages`}</span>
+            ) : null}
+          </p>
+          <p className="mt-2 text-taupe" data-sized-read={script.read}>
+            One full read of it takes about{" "}
+            <span className="font-medium text-ink">{script.read} credits</span>. {verdict(script.read)}
+          </p>
+          {onPlan ? (
+            <p className="mt-2 text-sm text-taupe" data-sized-plan={onPlan}>
+              You&rsquo;re on the {PLANS[onPlan].label} plan ({PLANS[onPlan].credits} credits a month).{" "}
+              {script.unlocked ? (
+                `You have ${viewer!.credits} credit${viewer!.credits === 1 ? "" : "s"} now.`
+              ) : (
+                <>
+                  {balanceLine(viewer!.credits, script.read)}{" "}
+                  {viewer!.credits < script.read && (
+                    <>
+                      <Link href="/settings/billing" className="text-brick hover:underline">
+                        Add credits
+                      </Link>
+                      {" · "}
+                    </>
+                  )}
+                  <Link href={`${script.path}#owner-unlock`} className="text-brick hover:underline">
+                    Unlock it with your plan
+                  </Link>
+                </>
+              )}
+            </p>
+          ) : (
+            !script.unlocked && (
+              <p className="mt-2 text-sm text-taupe">
+                Choose a plan and you land back on the script, unlocked.
+              </p>
+            )
+          )}
+        </section>
+      )}
+
       {/* Subscription tiers */}
-      <section className="mt-10 grid gap-5 lg:grid-cols-3">
-        {PLAN_ORDER.map((id) => {
+      <section className={`${script ? "mt-6" : "mt-10"} grid gap-5 lg:grid-cols-3`}>
+        {PLAN_ORDER.map((id, i) => {
           const p = PLANS[id];
+          const fit = fits?.[i] ?? null;
+          const theirs = onPlan === id;
           return (
             <div
               key={id}
+              data-plan={id}
               className={`relative rounded-2xl border bg-ivory p-8 ${
                 p.highlight ? "border-2 border-brick bg-elevated" : "border-tan"
               }`}
             >
-              {p.highlight && (
-                <span className="absolute -top-3 left-8 rounded-full bg-brick px-3 py-1 text-xs font-medium text-white">
-                  Most popular
+              {theirs ? (
+                <span className="absolute -top-3 left-8 rounded-full bg-forest px-3 py-1 text-xs font-medium text-white">
+                  Your plan
                 </span>
+              ) : (
+                p.highlight && (
+                  <span className="absolute -top-3 left-8 rounded-full bg-brick px-3 py-1 text-xs font-medium text-white">
+                    Most popular
+                  </span>
+                )
               )}
               <div className="font-mono text-xs uppercase tracking-wider text-muted">{p.label}</div>
               <div className="mt-2 flex items-baseline gap-1">
@@ -60,15 +161,41 @@ export default function Pricing() {
                 {p.credits} credits / month
               </div>
               <p className="mt-3 text-sm text-taupe">{p.blurb}</p>
-              <SubscribeButton
-                plan={id}
-                label={`Choose ${p.label}`}
-                className={`mt-6 w-full rounded-xl px-5 py-3 font-medium ${
-                  p.highlight
-                    ? "bg-brick text-white"
-                    : "border border-brick text-brick hover:bg-brick/5"
-                }`}
-              />
+              {fit && (
+                <p
+                  data-fit={fit.cover}
+                  className={`mt-3 rounded-lg px-3 py-2 text-sm ${
+                    fit.cover === "short" ? "bg-brick/10 text-brick" : "bg-forest/10 text-forest"
+                  }`}
+                >
+                  {fit.cover === "short" ? "" : "✓ "}
+                  {fitLine(fit)}
+                </p>
+              )}
+              {!onPlan ? (
+                <SubscribeButton
+                  plan={id}
+                  label={`Choose ${p.label}`}
+                  className={`mt-6 w-full rounded-xl px-5 py-3 font-medium ${
+                    p.highlight
+                      ? "bg-brick text-white"
+                      : "border border-brick text-brick hover:bg-brick/5"
+                  }`}
+                />
+              ) : theirs ? (
+                <ManagePlanButton
+                  label="Manage billing"
+                  className="mt-6 w-full rounded-xl border border-brick px-5 py-3 font-medium text-brick hover:bg-brick/5 disabled:opacity-60"
+                />
+              ) : (
+                <p className="mt-6 text-sm text-muted" data-on-another-plan>
+                  You&rsquo;re on the {PLANS[onPlan].label} plan. For more credits this month,{" "}
+                  <Link href="/settings/billing" className="text-brick hover:underline">
+                    add a top-up
+                  </Link>
+                  .
+                </p>
+              )}
             </div>
           );
         })}
@@ -87,11 +214,10 @@ export default function Pricing() {
           ))}
         </ul>
         <p className="mt-4 text-xs text-muted">
-          One credit voices about 1,000 characters of speech: a 10-page short is roughly 7 credits,
-          a 100-page feature about 85. You only spend credits when new audio is generated —
-          replays, edits, re-listening and downloads are always free, and re-selecting a voice
-          you&rsquo;ve already used costs nothing. Credits refill every billing cycle, and you can
-          add more anytime.
+          One credit voices about 1,000 characters of speech, and {CREDITS_IN_PAGES}. You only spend
+          credits when new audio is generated — replays, edits, re-listening and downloads are
+          always free, and re-selecting a voice you&rsquo;ve already used costs nothing. Credits
+          refill every billing cycle, and you can add more anytime.
         </p>
       </section>
 
@@ -132,12 +258,32 @@ export default function Pricing() {
             subscription. Includes MP4 and MP3 downloads and free replays. Private invite sharing
             comes with plans.
           </p>
-          <Link
-            href="/studio/upload"
-            className="mt-7 inline-flex rounded-xl bg-brick px-5 py-3 font-medium text-white"
-          >
-            Upload a script
-          </Link>
+          {toUnlock && (
+            <p
+              data-unlock-fit
+              className={`mt-3 rounded-lg px-3 py-2 text-sm ${
+                toUnlock.unlockCredits < toUnlock.read ? "bg-brick/10 text-brick" : "bg-forest/10 text-forest"
+              }`}
+            >
+              {toUnlock.unlockCredits < toUnlock.read ? "" : "✓ "}
+              {unlockLine(toUnlock)}
+            </p>
+          )}
+          {toUnlock ? (
+            <Link
+              href={`${toUnlock.path}#owner-unlock`}
+              className="mt-7 inline-flex rounded-xl bg-brick px-5 py-3 font-medium text-white"
+            >
+              {UNLOCK_THIS}
+            </Link>
+          ) : (
+            <Link
+              href="/studio/upload"
+              className="mt-7 inline-flex rounded-xl bg-brick px-5 py-3 font-medium text-white"
+            >
+              Upload a script
+            </Link>
+          )}
         </div>
       </section>
 

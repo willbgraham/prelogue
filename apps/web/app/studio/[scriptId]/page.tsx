@@ -11,7 +11,8 @@ import { ClipReel } from "@/components/ClipReel";
 import { AmbienceManager } from "@/components/AmbienceManager";
 import { ExportReadCard } from "@/components/ExportReadCard";
 import { RoleCasting } from "@/components/RoleCasting";
-import { announceReadChanged, buildRows } from "@/lib/shared";
+import { announceReadChanged } from "@/lib/shared";
+import { spokenOf } from "@/lib/spoken";
 import type { AmbienceConfig, ParsedScript, VoiceConfig } from "@/lib/shared";
 import { recordedVoiceName } from "@/lib/voiceSearch";
 
@@ -48,13 +49,7 @@ export default function CastingPage() {
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   // What is read aloud: the export card's time estimates and its unlock line go
   // by it (counted as the script page counts it).
-  const spoken = useMemo(() => {
-    const rows = buildRows(parsed);
-    return {
-      lines: rows.length,
-      chars: rows.reduce((n, r) => n + r.text.replace(/\s+/g, " ").trim().length, 0),
-    };
-  }, [parsed]);
+  const spoken = useMemo(() => spokenOf(parsed), [parsed]);
 
   const load = useCallback(async () => {
     const {
