@@ -31,6 +31,13 @@ export type Touch = {
   n?: string;
   /** utm_term */
   t?: string;
+  /**
+   * How the link reached them when it was not clicked where it was seen:
+   * "phone-link" for the email a phone visitor asks for so as to come back on
+   * a computer (components/SendToDesk.tsx). That link carries the tags of the
+   * visit that asked for it.
+   */
+  via?: string;
   /** The site that linked here, when it wasn't this one: its host name. */
   ref?: string;
   /** The page landed on: at most its first two path segments. */
@@ -54,12 +61,13 @@ export const SOURCE_KEY = "pl:src";
 /** A first visit older than this says nothing about a sign-up today. */
 export const KEEP_DAYS = 90;
 
-const TAGS: ["s" | "m" | "c" | "n" | "t", string][] = [
+const TAGS: ["s" | "m" | "c" | "n" | "t" | "via", string][] = [
   ["s", "utm_source"],
   ["m", "utm_medium"],
   ["c", "utm_campaign"],
   ["n", "utm_content"],
   ["t", "utm_term"],
+  ["via", "via"],
 ];
 const CLICK_IDS: [string, string][] = [
   ["fbclid", "fb"],
@@ -136,7 +144,7 @@ export function touchFrom(href: string, referrer: string, now: Date): Touch {
 
 /** Did this visit come from somewhere that can be named: a tagged link, an advert, another site? */
 export function isArrival(t: Touch): boolean {
-  return !!(t.s || t.m || t.c || t.n || t.t || t.cid || t.ref);
+  return !!(t.s || t.m || t.c || t.n || t.t || t.via || t.cid || t.ref);
 }
 
 /** A stored visit, read back: only the known fields, each cut to shape again. */

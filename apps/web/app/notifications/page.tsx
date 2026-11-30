@@ -6,6 +6,8 @@ import Link from "next/link";
 import { getBrowserClient } from "@/lib/supabase/client";
 
 const LABELS: Record<string, string> = {
+  upload_link: "Phone link sent",
+  upload_link_limit: "Phone link limit reached",
   new_script: "New Script",
   new_submission: "New Submission",
   writers_choice: "Writer's Choice",

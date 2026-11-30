@@ -53,6 +53,11 @@ export default function PrivacyPage() {
             sign up it is saved with your new account, so we can tell which adverts and links bring people
             to Prelogue. We keep it to ourselves.
           </li>
+          <li className={li}>
+            <strong>An address you ask us to send a link to.</strong> If you use &ldquo;Email me the
+            link&rdquo; on your phone, we send that one email to the address you give and keep a record
+            that we did. No account is made, and the address is not used for anything else.
+          </li>
         </ul>
 
         <h2 className={h2}>How we use your information</h2>

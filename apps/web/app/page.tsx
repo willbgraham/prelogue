@@ -3,6 +3,7 @@ import Image from "next/image";
 import { createClient } from "@/lib/supabase/server";
 import { SiteHeader } from "@/components/SiteHeader";
 import { HeroScriptDemo } from "@/components/HeroScriptDemo";
+import { SendToDesk } from "@/components/SendToDesk";
 import { MicIcon, VideoIcon, CastIcon, YouTubeIcon } from "@/components/icons";
 import type { Script } from "@/lib/shared";
 import { hasReadToHear } from "@/lib/listenable";
@@ -17,6 +18,12 @@ const EMOTION_TAGS = ["[scared]", "[whispers]", "[angry]", "[sad]", "[cheerfully
 
 export default async function Home() {
   const supabase = await createClient();
+  // Whether someone is signed in decides if a phone visitor is offered the
+  // link by email (SendToDesk). It is asked here so that the page arrives with
+  // that settled; for a visitor with no session it asks nobody.
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
   const { data } = await supabase
     .from("scripts")
     .select("id, slug, title, logline, genre, visibility, cover_image_url, full_read_unlocked")
@@ -61,6 +68,7 @@ export default async function Home() {
               Upload a script
             </Link>
           </div>
+          <SendToDesk signedIn={!!user} collapsed className="mt-2 max-w-md" />
           <p className="mt-4 font-mono text-[11px] uppercase tracking-wider text-muted">
             {`Private by default · you keep all rights · plans from ${PLANS_FROM}/mo or ${UNLOCK_PRICE} once`}
           </p>

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { PLANS_FROM, UNLOCK_PRICE } from "@/lib/shared/plans";
+import { SendToDesk } from "@/components/SendToDesk";
 
 /**
  * The ask, placed directly under the table read — the moment someone has just
@@ -40,6 +41,8 @@ export function WriterCTA({
           </Link>
         )}
       </div>
+      {/* On a phone the script is somewhere else: the way on is an email to open at the computer. */}
+      {!signedIn && <SendToDesk signedIn={false} className="mx-auto mt-5 max-w-md" />}
       <p className="mt-4 font-mono text-[11px] uppercase tracking-wider text-muted">
         {`Private by default · plans from ${PLANS_FROM}/mo or ${UNLOCK_PRICE} once`}
       </p>
