@@ -142,28 +142,129 @@ function planFromSub(sub: Stripe.Subscription): string | null {
   return hit ? hit[0] : null;
 }
 
-/** Sync a subscription onto the user row. resetUsage=true on a fresh period
- *  (creation / renewal) so the monthly page budget starts clean. */
-async function applySubscription(sub: Stripe.Subscription, resetUsage: boolean) {
+// ---- Subscriptions ---------------------------------------------------------
+//
+// Stripe tells us about one checkout in a burst: the subscription created, its
+// first invoice paid, the subscription updated, all inside a second, delivered
+// side by side and in no promised order. Each notice carries the subscription
+// as it stood when the notice was made, laid out the way the endpoint's API
+// version lays it out (newer versions keep the end of the paid period on the
+// subscription's items, not on the subscription).
+//
+// Taking those copies at their word meant the last notice to be handled won.
+// A subscriber's renewal date was wiped by a copy that had none (Nov 2026: the
+// billing page said "225 refill on —"), and a copy from before the payment
+// went through could have left a paid plan marked unpaid, with nothing to
+// correct it until the next month's invoice.
+//
+// So a notice is only ever a reason to look. The subscription is fetched from
+// Stripe as it stands now, and that is what goes on the user's row: however
+// many notices arrive, in whatever order, they all write the same thing.
+
+/** When the paid period ends (seconds), wherever this API version keeps it. */
+function periodEnd(sub: Stripe.Subscription): number | null {
+  // deno-lint-ignore no-explicit-any
+  const s = sub as any;
+  if (typeof s.current_period_end === "number" && s.current_period_end > 0) return s.current_period_end;
+  const onItem = s.items?.data?.[0]?.current_period_end;
+  return typeof onItem === "number" && onItem > 0 ? onItem : null;
+}
+
+/** The subscriber has paid for the period: the month's credits are theirs. */
+const PAID_UP = new Set(["active", "trialing"]);
+/** The subscription is over. */
+const OVER = new Set(["canceled", "incomplete_expired"]);
+
+/**
+ * The plan's credits for a new period: the balance is brought up TO the
+ * allowance (not stacked, so idle months don't pile up a liability). Safe to
+ * repeat, so a grant that fails is thrown: the handler answers 500 and Stripe
+ * sends the notice again, instead of a subscriber being left without credits.
+ */
+async function grantPlanCredits(userId: string, credits: number, subId: string) {
+  const { error } = await admin.rpc("grant_credits", {
+    p_user: userId,
+    p_credits: credits,
+    p_reason: "plan_grant",
+    p_ref: subId,
+    p_set_to_at_least: true,
+  });
+  if (error) throw new Error(`plan grant failed: ${error.message}`);
+}
+
+/**
+ * Take the plan off a user's row because this subscription has ended. Only if
+ * it is the subscription on the row: a late notice about an old subscription
+ * must not end the one that replaced it.
+ */
+async function endPlan(userId: string, subId: string) {
+  const { data, error } = await admin
+    .from("users")
+    .select("stripe_subscription_id")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw new Error(`plan lookup failed: ${error.message}`);
+  const onRow = (data?.stripe_subscription_id as string | null | undefined) ?? null;
+  if (onRow && onRow !== subId) return;
+  const { error: updateError } = await admin
+    .from("users")
+    .update({ plan: "free", plan_status: "canceled", stripe_subscription_id: null })
+    .eq("id", userId);
+  if (updateError) throw new Error(`plan update failed: ${updateError.message}`);
+}
+
+/**
+ * Put a subscription on its user's row as Stripe has it NOW (see above).
+ * newPeriod: a period has just started (the subscription was created, or an
+ * invoice was paid), so the monthly page budget starts clean and, once the
+ * subscription is paid up, the balance is brought up to the plan's allowance.
+ *
+ * Anything that goes wrong is thrown, so the notice is sent again; the one
+ * exception is a subscription Stripe has no record of, which nothing can be
+ * done about and no retry would change.
+ */
+async function applySubscription(
+  subId: string,
+  newPeriod: boolean
+): Promise<{ sub: Stripe.Subscription; userId: string; planId: string | null } | null> {
+  let sub: Stripe.Subscription;
+  try {
+    sub = await stripe.subscriptions.retrieve(subId);
+  } catch (err) {
+    // deno-lint-ignore no-explicit-any
+    const e = err as any;
+    if (e?.code === "resource_missing" || e?.statusCode === 404) {
+      console.error("stripe-webhook: a notice about a subscription Stripe does not have", subId);
+      return null;
+    }
+    throw err;
+  }
   const userId = await findUserId(sub.metadata?.user_id, sub.customer);
-  if (!userId) return;
+  if (!userId) return null;
   const planId = planFromSub(sub);
+
+  if (OVER.has(sub.status)) {
+    await endPlan(userId, sub.id);
+    return { sub, userId, planId };
+  }
+
   const patch: Record<string, unknown> = {
     plan: planId ?? "free",
     plan_status: sub.status,
     stripe_subscription_id: sub.id,
-    plan_renews_at: sub.current_period_end
-      ? new Date(sub.current_period_end * 1000).toISOString()
-      : null,
   };
-  if (resetUsage) patch.plan_pages_used = 0;
-  await admin.from("users").update(patch).eq("id", userId);
+  // A date is only ever replaced by a date: one that can't be read leaves the
+  // one on the row alone.
+  const end = periodEnd(sub);
+  if (end) patch.plan_renews_at = new Date(end * 1000).toISOString();
+  if (newPeriod) patch.plan_pages_used = 0;
+  const { error } = await admin.from("users").update(patch).eq("id", userId);
+  if (error) throw new Error(`plan update failed: ${error.message}`);
 
-  // Fresh period → top the balance up TO the plan allowance (not stacking, so
-  // idle months don't accumulate an unbounded liability).
-  if (resetUsage && planId && PLANS[planId]) {
-    await grantCredits(userId, PLANS[planId].credits, "plan_grant", sub.id, true);
+  if (newPeriod && planId && PLANS[planId] && PAID_UP.has(sub.status)) {
+    await grantPlanCredits(userId, PLANS[planId].credits, sub.id);
   }
+  return { sub, userId, planId };
 }
 
 Deno.serve(async (req) => {
@@ -252,12 +353,13 @@ Deno.serve(async (req) => {
 
       // Subscription lifecycle → users.plan / plan_status / budget.
       case "customer.subscription.created": {
-        const sub = event.data.object as Stripe.Subscription;
-        await applySubscription(sub, true);
+        const noticed = event.data.object as Stripe.Subscription;
+        const applied = await applySubscription(noticed.id, true);
         // Once per subscription (sub.id dedups retries). Value = tier price.
+        const sub = applied?.sub ?? noticed;
         const planId = planFromSub(sub);
         if (planId && PLANS[planId]) {
-          const uid = await findUserId(sub.metadata?.user_id, sub.customer);
+          const uid = applied?.userId ?? (await findUserId(sub.metadata?.user_id, sub.customer));
           let email: string | null = null;
           if (uid) {
             const { data: au } = await admin.auth.admin.getUserById(uid);
@@ -277,16 +379,17 @@ Deno.serve(async (req) => {
       }
       case "customer.subscription.updated":
         // Status / tier / renewal-date change; don't wipe mid-cycle usage.
-        await applySubscription(event.data.object as Stripe.Subscription, false);
+        await applySubscription((event.data.object as Stripe.Subscription).id, false);
         break;
       case "customer.subscription.deleted": {
-        const sub = event.data.object as Stripe.Subscription;
-        const userId = await findUserId(sub.metadata?.user_id, sub.customer);
-        if (userId) {
-          await admin
-            .from("users")
-            .update({ plan: "free", plan_status: "canceled", stripe_subscription_id: null })
-            .eq("id", userId);
+        // Stripe still has an ended subscription on record, marked canceled, and
+        // that is what takes the plan off the row. If it truly has none, the
+        // notice itself is all there is to go on.
+        const noticed = event.data.object as Stripe.Subscription;
+        const applied = await applySubscription(noticed.id, false);
+        if (!applied) {
+          const userId = await findUserId(noticed.metadata?.user_id, noticed.customer);
+          if (userId) await endPlan(userId, noticed.id);
         }
         break;
       }
@@ -300,10 +403,7 @@ Deno.serve(async (req) => {
           (inv as any).parent?.subscription_details?.subscription ??
           null;
         const subId = typeof rawSub === "string" ? rawSub : rawSub?.id;
-        if (subId) {
-          const sub = await stripe.subscriptions.retrieve(subId);
-          await applySubscription(sub, true);
-        }
+        if (subId) await applySubscription(subId, true);
         break;
       }
       case "invoice.payment_failed": {
