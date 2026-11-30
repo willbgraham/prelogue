@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { myAccount } from "@/lib/account";
 import { pricingHref } from "@/lib/checkoutReturn";
 import { refusalBody } from "@/lib/shared/voiceCues";
 import {
@@ -67,11 +68,8 @@ export function OwnerUnlock({
         data: { user },
       } = await supabase.auth.getUser();
       if (!user) return;
-      const { data } = await supabase
-        .from("users")
-        .select("plan, plan_status, credits_balance")
-        .eq("id", user.id)
-        .single();
+      // Their own plan and balance: lib/account.ts (the table no longer hands these out).
+      const data = await myAccount(supabase).catch(() => null);
       if (data) {
         setPlan({
           plan: data.plan ?? null,

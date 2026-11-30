@@ -12,6 +12,16 @@ export type NotificationType =
   | "audience_vote"
   | "new_comment";
 
+/**
+ * The columns of public.users that anyone may read: the public profile. The
+ * others (plan, credits, Stripe ids, notification settings) are readable only
+ * by the server, so asking the table for "*" is refused; a user's own private
+ * fields come from the my_account() function (see lib/auth.tsx).
+ * KEEP IN SYNC with supabase/migrations/20261130110000_users_private_columns.sql.
+ */
+export const PUBLIC_USER_COLUMNS =
+  "id, role, roles, display_name, username, avatar_url, bio, website, links, genre_specialties, writers_choice_count, audience_favorite_count, demo_reel_url, created_at, is_admin";
+
 export interface User {
   id: string;
   /** The user's currently active role (drives all role-gated UI). */

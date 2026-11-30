@@ -13,7 +13,7 @@ import { useLocalSearchParams, useRouter, Stack } from "expo-router";
 import { Feather } from "@expo/vector-icons";
 import { supabase } from "@/lib/supabase";
 import { FollowButton } from "@/components/FollowButton";
-import type { User, Submission } from "@/lib/types";
+import { PUBLIC_USER_COLUMNS, type User, type Submission } from "@/lib/types";
 import { colors, radius, spacing } from "@/lib/theme";
 
 export default function ActorProfileScreen() {
@@ -29,7 +29,7 @@ export default function ActorProfileScreen() {
 
   async function fetchData() {
     const [actorRes, subsRes] = await Promise.all([
-      supabase.from("users").select("*").eq("id", id).single(),
+      supabase.from("users").select(PUBLIC_USER_COLUMNS).eq("id", id).single(),
       supabase
         .from("submissions")
         .select("*, character:characters!submissions_character_id_fkey(name), script:scripts!submissions_script_id_fkey(id, title)")

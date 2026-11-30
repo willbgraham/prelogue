@@ -12,6 +12,7 @@ import {
 import { useLocalSearchParams, useRouter, Stack } from "expo-router";
 import { Feather } from "@expo/vector-icons";
 import { supabase } from "@/lib/supabase";
+import { PUBLIC_USER_COLUMNS } from "@/lib/types";
 import { colors, radius, spacing, genreColors } from "@/lib/theme";
 
 // Feather has no TikTok glyph — "music" stands in.
@@ -33,7 +34,7 @@ export default function PublicProfileScreen() {
   useEffect(() => {
     (async () => {
       setLoading(true);
-      const { data: p } = await supabase.from("users").select("*").eq("username", username).single();
+      const { data: p } = await supabase.from("users").select(PUBLIC_USER_COLUMNS).eq("username", username).single();
       if (p) {
         setProfile(p);
         const [{ data: sc }, { data: sub }] = await Promise.all([

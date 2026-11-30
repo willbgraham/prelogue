@@ -2,7 +2,7 @@ import React, { createContext, useContext, useEffect, useState } from "react";
 import { Session } from "@supabase/supabase-js";
 import * as Linking from "expo-linking";
 import { supabase } from "./supabase";
-import type { User } from "./types";
+import { PUBLIC_USER_COLUMNS, type User } from "./types";
 
 interface AuthContextType {
   session: Session | null;
@@ -23,16 +23,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   async function fetchProfile(userId: string) {
-    const { data, error } = await supabase
-      .from("users")
-      .select("*")
-      .eq("id", userId)
-      .single();
+    // The public profile from the table, and the user's own private fields
+    // (plan, credits, notification settings) from my_account(), which answers
+    // only for the caller: the table no longer hands those out to anyone.
+    const [{ data, error }, own] = await Promise.all([
+      supabase.from("users").select(PUBLIC_USER_COLUMNS).eq("id", userId).single(),
+      supabase.rpc("my_account").maybeSingle(),
+    ]);
     if (error) {
       console.error("Error fetching profile:", error.message);
       setProfile(null);
     } else {
-      setProfile(data as User);
+      setProfile({ ...(data as object), ...((own.data as object | null) ?? {}) } as User);
     }
   }
 

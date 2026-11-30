@@ -10,6 +10,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { hasLivePlan, isActiveStatus, isPlanId, planCredits, type PlanId } from "./shared/plans";
 import { refusalBody } from "./shared/voiceCues";
+import { myAccount } from "./account";
 
 /** A script id as it travels in a link. Nothing else is ever put into a return address. */
 const SCRIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -98,13 +99,7 @@ export async function startPlanCheckout(
   }
   let me: { plan: string | null; plan_status: string | null } | null = null;
   try {
-    const { data: row, error: rowError } = await client
-      .from("users")
-      .select("plan, plan_status")
-      .eq("id", user.id)
-      .maybeSingle();
-    if (rowError) throw rowError;
-    me = (row as { plan: string | null; plan_status: string | null } | null) ?? null;
+    me = await myAccount(client);
   } catch {
     return {
       kind: "error",
@@ -177,19 +172,12 @@ export async function finishSubscribed(
   scriptId: string,
   { tries = 16, waitMs = 2000, sleep = pause, cancelled }: FinishOptions = {}
 ): Promise<FinishOutcome> {
-  let userId: string | null = null;
   for (let i = 0; i < tries; i++) {
     if (i > 0) await sleep(waitMs);
     if (cancelled?.()) return { state: "waiting" };
     try {
-      // Has the payment reached us? The writer's own row says which plan they are on.
-      if (!userId) userId = (await client.auth.getUser()).data.user?.id ?? null;
-      if (!userId) continue;
-      const { data: me } = await client
-        .from("users")
-        .select("plan, plan_status, credits_balance")
-        .eq("id", userId)
-        .maybeSingle();
+      // Has the payment reached us? Their own account says which plan they are on.
+      const me = await myAccount(client);
       if (!me || !isPlanId(me.plan) || !isActiveStatus(me.plan_status)) continue; // not yet
 
       const res = await client.functions.invoke("subscription-unlock", { body: { script_id: scriptId } });

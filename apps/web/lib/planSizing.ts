@@ -13,6 +13,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ParsedScript } from "./shared/types";
 import { scriptToReturnTo } from "./checkoutReturn";
+import { myAccount } from "./account";
 import { sizeOf, type ScriptSize } from "./planFit";
 import { hasLivePlan, type PlanId } from "./shared/plans";
 import { spokenOf } from "./spoken";
@@ -41,18 +42,14 @@ export async function plansViewer(
   userId: string,
   carried: string | null
 ): Promise<PlansViewer> {
-  const [plan, script] = await Promise.all([planOf(client, userId), scriptOf(client, userId, carried)]);
+  const [plan, script] = await Promise.all([planOf(client), scriptOf(client, userId, carried)]);
   return { ...plan, script };
 }
 
-async function planOf(client: SupabaseClient, userId: string): Promise<{ plan: PlanId | null; credits: number }> {
+async function planOf(client: SupabaseClient): Promise<{ plan: PlanId | null; credits: number }> {
   try {
-    const { data } = await client
-      .from("users")
-      .select("plan, plan_status, credits_balance")
-      .eq("id", userId)
-      .maybeSingle();
-    const row = data as { plan: string | null; plan_status: string | null; credits_balance: number | null } | null;
+    // Their own plan and balance: lib/account.ts (the table no longer hands these out).
+    const row = await myAccount(client);
     return {
       plan: row && hasLivePlan(row.plan, row.plan_status) ? (row.plan as PlanId) : null,
       credits: typeof row?.credits_balance === "number" ? row.credits_balance : 0,

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { getBrowserClient } from "@/lib/supabase/client";
 import { isActiveStatus } from "@/lib/shared/plans";
 import { pricingHref } from "@/lib/checkoutReturn";
+import { myAccount } from "@/lib/account";
 
 type Vis = "public" | "hidden" | "private";
 
@@ -49,12 +50,9 @@ export function OwnerPanel({
         setCanInvite(false);
         return;
       }
-      const { data } = await supabase
-        .from("users")
-        .select("plan_status")
-        .eq("id", user.id)
-        .single();
-      setCanInvite(isActiveStatus(data?.plan_status));
+      // Their own plan: lib/account.ts (the table no longer hands it out).
+      const account = await myAccount(supabase).catch(() => null);
+      setCanInvite(isActiveStatus(account?.plan_status));
     })();
   }, [supabase]);
 

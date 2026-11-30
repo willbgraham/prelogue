@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { myAccount } from "@/lib/account";
 import {
   CREDITS_IN_PAGES,
   PLANS,
@@ -21,7 +22,8 @@ type Billing = {
   status: string | null;
   credits: number;
   renewsAt: string | null;
-  customerId: string | null;
+  /** They have a Stripe customer, so billing history can be opened. */
+  hasBillingAccount: boolean;
 };
 type LedgerRow = {
   id: string;
@@ -66,12 +68,9 @@ export default function BillingPage() {
       router.push("/sign-in?next=/settings/billing");
       return;
     }
-    const [{ data }, { data: rows }] = await Promise.all([
-      supabase
-        .from("users")
-        .select("plan, plan_status, credits_balance, plan_renews_at, stripe_customer_id")
-        .eq("id", user.id)
-        .single(),
+    const [data, { data: rows }] = await Promise.all([
+      // Their own plan and balance: lib/account.ts (the table no longer hands these out).
+      myAccount(supabase).catch(() => null),
       supabase
         .from("credit_ledger")
         .select("id, delta, reason, balance_after, created_at")
@@ -83,7 +82,7 @@ export default function BillingPage() {
       status: data?.plan_status ?? null,
       credits: data?.credits_balance ?? 0,
       renewsAt: data?.plan_renews_at ?? null,
-      customerId: data?.stripe_customer_id ?? null,
+      hasBillingAccount: data?.has_billing_account === true,
     });
     setLedger((rows as LedgerRow[]) ?? []);
     setLoading(false);
@@ -269,7 +268,7 @@ export default function BillingPage() {
             >
               See plans
             </Link>
-            {b?.customerId && (
+            {b?.hasBillingAccount && (
               <button
                 onClick={openPortal}
                 disabled={portalBusy}

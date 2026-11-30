@@ -14,6 +14,7 @@ import { useRouter } from "expo-router";
 import { Feather } from "@expo/vector-icons";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { PUBLIC_USER_COLUMNS } from "@/lib/types";
 import { colors, radius, spacing, genreColors } from "@/lib/theme";
 import { ScriptCardSkeleton } from "@/components/Skeleton";
 import { ErrorState } from "@/components/ErrorState";
@@ -83,7 +84,7 @@ export default function HomeScreen() {
           .limit(10),
         supabase
           .from("users")
-          .select("*")
+          .select(PUBLIC_USER_COLUMNS)
           .eq("role", "actor")
           .order("writers_choice_count", { ascending: false })
           .limit(5),
