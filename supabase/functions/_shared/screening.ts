@@ -1,28 +1,26 @@
 // What the private screening page (apps/web/app/aric) may show, and how its password is checked.
 // Used by supabase/functions/screening; kept apart so it can be tested on its own.
 //
-// Only Prelogue's own reads are shown: Booth Nine, the demo on the site, and the Prelogue Originals,
-// the short daily scenes made for Prelogue's social channels (video-worker/src/daily.js), all owned by
-// the house account. A writer's script is never shown here. The terms let Prelogue show a writer's
-// script only as its writer has set it, and every writer's finished read is private. So what is shown
-// is decided by who owns the script, never by which scripts happen to have a video.
+// The page shows writers' reads, and only the ones named in the project secret SCREENING_SCRIPTS
+// (script ids, separated by commas or spaces). A writer's script is private to them: the terms let
+// Prelogue show it only as its writer has set it. So a script is named there only once its writer has
+// said yes to it being shared on this page, and taken out if they change their mind. With nothing
+// named, the page shows nothing. Nothing is shown because of who owns it or because it has a video.
 
-/** Prelogue Originals, the house account that owns the daily scenes. */
-export const HOUSE_WRITER = "e13e3e11-e65a-4318-a96a-384b442f113a";
-/** Booth Nine, the demo on the site. */
-export const DEMO_SCRIPT = "b0078900-0000-4000-8000-000000000009";
 /** Where the finished videos are kept (private). */
 export const BUCKET = "daily-renders";
 /** How long each video's link lasts. The page asks for fresh ones if a link has run out. */
 export const LINK_SECONDS = 12 * 60 * 60;
 /** A wrong password is answered only after this long, to slow down guessing. */
 export const WRONG_PASSWORD_MS = 800;
+/** More scripts than the page would ever show: anything past this is ignored. */
+export const MOST_SCRIPTS = 100;
 /** Longer than any password anyone would type: not compared at all. */
 const LONGEST_PASSWORD = 200;
+const SCRIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface ScriptRow {
   id: string;
-  writer_id: string | null;
   title: string | null;
   genre: string | null;
   logline: string | null;
@@ -46,15 +44,21 @@ export interface Showing {
   logline: string | null;
   /** The video's length, or null if it was not recorded. */
   seconds: number | null;
-  demo: boolean;
   /** The file in BUCKET. Not handed out: the page gets a signed link instead. */
   path: string;
-  made: string;
 }
 
-/** Is this script Prelogue's own? Nothing else is ever shown. */
-export function isOurs(script: { id: string; writer_id: string | null }): boolean {
-  return script.writer_id === HOUSE_WRITER || script.id === DEMO_SCRIPT;
+/**
+ * The scripts the page may show, in the order given: the ids named in SCREENING_SCRIPTS. Anything that
+ * is not a script id is ignored, a repeat counts once, and nothing named means nothing shown.
+ */
+export function sharedScripts(named: string | null | undefined): string[] {
+  const ids: string[] = [];
+  for (const part of (named ?? "").toLowerCase().split(/[\s,]+/)) {
+    if (SCRIPT_ID.test(part) && !ids.includes(part)) ids.push(part);
+    if (ids.length === MOST_SCRIPTS) break;
+  }
+  return ids;
 }
 
 /** A finished video: the read as a video (not the audio-only export), done, with a file. */
@@ -68,31 +72,34 @@ const when = (iso: string) => {
 };
 
 /**
- * The newest finished video of each of our scripts, the demo first and then the newest scenes first.
- * Scripts that are not ours are dropped here as well as in the query that fetched them.
+ * The newest finished video of each shared script, in the order the scripts were named. A script that is
+ * not named is dropped here as well as in the query that fetched it; a named one with no finished video
+ * is left out until it has one.
  */
-export function pickShowings(scripts: ScriptRow[], renders: RenderRow[]): Showing[] {
-  const ours = new Map(scripts.filter(isOurs).map((s) => [s.id, s]));
+export function pickShowings(scripts: ScriptRow[], renders: RenderRow[], shared: string[]): Showing[] {
+  const named = new Set(shared);
+  const byId = new Map(scripts.filter((s) => named.has(s.id)).map((s) => [s.id, s]));
   const newest = new Map<string, RenderRow>();
   for (const r of renders) {
-    if (!isFinishedVideo(r) || !ours.has(r.script_id)) continue;
+    if (!isFinishedVideo(r) || !byId.has(r.script_id)) continue;
     const had = newest.get(r.script_id);
     if (!had || when(r.created_at) > when(had.created_at)) newest.set(r.script_id, r);
   }
-  const showings = [...newest.values()].map((r): Showing => {
-    const s = ours.get(r.script_id)!;
-    return {
+  const showings: Showing[] = [];
+  for (const id of shared) {
+    const s = byId.get(id);
+    const r = newest.get(id);
+    if (!s || !r) continue;
+    showings.push({
       id: s.id,
       title: s.title?.trim() || "Untitled",
       genre: s.genre?.trim() || null,
       logline: s.logline?.trim() || null,
       seconds: r.duration_frames && r.fps ? Math.round(r.duration_frames / r.fps) : null,
-      demo: s.id === DEMO_SCRIPT,
       path: r.video_path!,
-      made: r.created_at,
-    };
-  });
-  return showings.sort((a, b) => (a.demo !== b.demo ? (a.demo ? -1 : 1) : when(b.made) - when(a.made)));
+    });
+  }
+  return showings;
 }
 
 /**

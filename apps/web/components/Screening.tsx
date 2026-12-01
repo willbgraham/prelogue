@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getBrowserClient } from "@/lib/supabase/client";
 
-// The private screening page (app/aric): a password, then Prelogue's own reads as videos.
-// The videos' links come only from the screening function, and only for the right password
-// (supabase/functions/screening, which also says what is shown and why).
+// The private screening page (app/aric): a password, then writers' reads as videos, only those
+// whose writers have said yes. The videos' links come only from the screening function, and only
+// for the right password (supabase/functions/screening, which also says what is shown and why).
 
 type Video = {
   id: string;
@@ -13,7 +13,6 @@ type Video = {
   genre: string | null;
   logline: string | null;
   seconds: number | null;
-  demo: boolean;
   url: string;
 };
 
@@ -179,9 +178,9 @@ export function Screening() {
     <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-10 sm:px-6" data-screening="open">
       <h1 className="font-slab text-3xl">Table reads</h1>
       <p className="mt-2 max-w-2xl text-taupe">
-        Each video is a script performed by Prelogue&rsquo;s AI cast, typed out on screen as it&rsquo;s read.
-        Booth Nine is the demo on prelogue.studio; the others are Prelogue Originals, short scenes made for
-        our social channels.
+        Each video is a writer&rsquo;s script performed by Prelogue&rsquo;s AI cast, typed out on screen as
+        it&rsquo;s read. They&rsquo;re shared with you privately, with each writer&rsquo;s permission: please
+        keep them to yourself.
       </p>
       {videos.length > 0 && (
         <p className="mt-1 text-sm text-muted">
@@ -190,7 +189,9 @@ export function Screening() {
         </p>
       )}
       {videos.length === 0 ? (
-        <p className="mt-8 text-taupe">There are no videos to show just now.</p>
+        <p className="mt-8 text-taupe" data-screening-empty>
+          There are no reads to show yet. Please check back soon.
+        </p>
       ) : (
         <ul className="mt-8 grid grid-cols-1 gap-x-6 gap-y-10 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {videos.map((v) => (
@@ -211,10 +212,7 @@ export function Screening() {
                   <span className="shrink-0 text-xs tabular-nums text-muted">{clock(v.seconds)}</span>
                 )}
               </div>
-              <div className="text-xs uppercase tracking-wide text-muted">
-                {v.demo ? "Demo" : "Prelogue Original"}
-                {v.genre ? ` · ${v.genre}` : ""}
-              </div>
+              {v.genre && <div className="text-xs uppercase tracking-wide text-muted">{v.genre}</div>}
               {v.logline && <p className="mt-1 text-sm text-taupe">{v.logline}</p>}
             </li>
           ))}

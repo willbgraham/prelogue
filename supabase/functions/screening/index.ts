@@ -1,27 +1,24 @@
 // The private screening page (apps/web/app/aric): answers its password with the videos to play.
 //
-// Shown: Prelogue's own reads only, Booth Nine (the demo on the site) and the Prelogue Originals
-// (the short daily scenes made for Prelogue's social channels). Writers' scripts are never listed;
-// _shared/screening.ts says why and how.
+// Shown: only the writers' reads named in the project secret SCREENING_SCRIPTS, each named once its
+// writer has said yes; nothing else. _shared/screening.ts says why and how.
 //
 // Body:    { password }
-// Answers: { ok: true, videos: [{ id, title, genre, logline, seconds, demo, url }] }   200
+// Answers: { ok: true, videos: [{ id, title, genre, logline, seconds, url }] }   200 (possibly none)
 //      or  { ok: false, error: "wrong_password" }   401, after a short wait
 //      or  { ok: false, error: "try_again" }        503, the list or its links could not be made
 //
 // The password is the project secret SCREENING_PASSWORD. It is not in the code because this
 // repository is public. With no secret set, nothing opens. Each url is a link to the private
-// daily-renders bucket signed for LINK_SECONDS; nothing else is handed out (no file paths, no ids
-// of writers).
+// daily-renders bucket signed for LINK_SECONDS; nothing else is handed out (no file paths, no writers).
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   BUCKET,
-  DEMO_SCRIPT,
-  HOUSE_WRITER,
   LINK_SECONDS,
   WRONG_PASSWORD_MS,
   passwordMatches,
   pickShowings,
+  sharedScripts,
 } from "../_shared/screening.ts";
 
 const corsHeaders = {
@@ -45,15 +42,16 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "wrong_password" }, 401);
   }
 
+  const shared = sharedScripts(Deno.env.get("SCREENING_SCRIPTS"));
+  if (!shared.length) return json({ ok: true, videos: [] });
+
   try {
     const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const { data: scripts, error: scriptsError } = await admin
       .from("scripts")
-      .select("id, writer_id, title, genre, logline")
-      .or(`writer_id.eq.${HOUSE_WRITER},id.eq.${DEMO_SCRIPT}`);
+      .select("id, title, genre, logline")
+      .in("id", shared);
     if (scriptsError) throw scriptsError;
-    const ids = (scripts ?? []).map((s: { id: string }) => s.id);
-    if (!ids.length) return json({ ok: true, videos: [] });
 
     const { data: renders, error: rendersError } = await admin
       .from("daily_renders")
@@ -61,10 +59,10 @@ Deno.serve(async (req) => {
       .eq("variant", "ai")
       .in("status", ["ready", "posted"])
       .not("video_path", "is", null)
-      .in("script_id", ids);
+      .in("script_id", shared);
     if (rendersError) throw rendersError;
 
-    const showings = pickShowings(scripts ?? [], renders ?? []);
+    const showings = pickShowings(scripts ?? [], renders ?? [], shared);
     if (!showings.length) return json({ ok: true, videos: [] });
 
     const { data: signed, error: signError } = await admin.storage
@@ -82,7 +80,6 @@ Deno.serve(async (req) => {
         genre: s.genre,
         logline: s.logline,
         seconds: s.seconds,
-        demo: s.demo,
         url: links.get(s.path)!,
       }));
     if (videos.length < showings.length) {
