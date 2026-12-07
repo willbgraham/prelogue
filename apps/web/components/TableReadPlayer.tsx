@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   announceReadChanged,
@@ -108,6 +108,7 @@ export function TableReadPlayer({
   canChangeVoices = false,
   isOwner = false,
   listenable = true,
+  startHint,
 }: {
   scriptId: string;
   parsed: ParsedScript | null;
@@ -123,6 +124,9 @@ export function TableReadPlayer({
   // nothing for them, so the player says so at once and offers no Play. It used
   // to offer one, read "Generating 0%…100%" on a press, and then say "locked".
   listenable?: boolean;
+  // A line under the big Play a phone shows before the read starts (the demo says
+  // it is a sample). Nothing on a computer, where the stage has no such button.
+  startHint?: string;
 }) {
   const rows = useMemo(() => buildRows(parsed), [parsed]);
   const characters = useMemo(() => {
@@ -191,6 +195,11 @@ export function TableReadPlayer({
   const [playing, setPlaying] = useState(false);
   const [reveal, setReveal] = useState(0);
   const [needsTap, setNeedsTap] = useState(false);
+  // On a phone a visitor's script text is folded away until asked for (see the
+  // toggle above it): the stage already shows each line as it is read, and the
+  // open box put a screen of type between Play and the "Your turn" card.
+  const [scriptOpen, setScriptOpen] = useState(false);
+  const scriptBoxId = useId();
   const [showSoundHelp, setShowSoundHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Lines the voice provider couldn't generate, and why. Surfaced as a
@@ -876,15 +885,38 @@ export function TableReadPlayer({
             )}
           </div>
         )}
+        {/* Phones, before the read starts: the stage is one big Play. At rest it showed
+            the first line in large type, which on a phone reads as a page of text,
+            not as something to press. */}
+        {!ready && !preparing && !playing && (
+          <button
+            type="button"
+            data-start-play
+            onClick={handlePlay}
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#faf7ef]/95 px-6 text-center sm:hidden"
+          >
+            <span
+              aria-hidden="true"
+              className="flex h-16 w-16 items-center justify-center rounded-full bg-brick pl-1 text-2xl text-white shadow-lg"
+            >
+              ▶
+            </span>
+            <span className="font-slab text-lg leading-tight text-ink">Play the table read</span>
+            {startHint && <span className="max-w-xs text-sm leading-snug text-taupe">{startHint}</span>}
+          </button>
+        )}
       </div>
       )}
 
+      {/* On a phone the buttons stay on one line each (they used to break into two
+          lines apiece), Restart is its arrow alone, and the caching note is left out.
+          While playing, "No sound?" and the line count wrap to a line of their own. */}
       {listenable && (
-      <div className="flex items-center gap-3 border-b border-tan px-4 py-3">
+      <div className="flex items-center gap-3 border-b border-tan px-4 py-3 max-sm:flex-wrap max-sm:gap-x-2 max-sm:gap-y-2">
         <button
           onClick={handlePlay}
           disabled={preparing}
-          className="inline-flex items-center gap-2 rounded-lg bg-brick px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+          className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-brick px-4 py-2 text-sm font-medium text-white disabled:opacity-60 max-sm:py-2.5"
         >
           {preparing
             ? `Generating ${Math.round(progress * 100)}%`
@@ -894,22 +926,22 @@ export function TableReadPlayer({
         </button>
         <button
           onClick={handleRestart}
-          className="rounded-lg border border-tan px-3 py-2 text-sm text-taupe hover:bg-elevated"
+          className="whitespace-nowrap rounded-lg border border-tan px-3 py-2 text-sm text-taupe hover:bg-elevated max-sm:py-2.5"
         >
-          ↺ Restart
+          ↺<span className="max-sm:sr-only"> Restart</span>
         </button>
         {/* Everyone can open the picker: writers (and the demo) re-cast AI voices;
             on real scripts visitors cast actors into the roles instead. */}
         <button
           onClick={() => setShowPicker(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-brick px-3 py-2 text-sm font-medium text-white hover:bg-brick/90"
+          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-brick px-3 py-2 text-sm font-medium text-white hover:bg-brick/90 max-sm:py-2.5"
         >
           <CastIcon className="h-4 w-4" />
           Choose Cast
         </button>
-        <div className="ml-auto flex items-center gap-3 font-mono text-xs text-muted">
+        <div className="ml-auto flex items-center gap-3 whitespace-nowrap font-mono text-xs text-muted">
           {videosTotal > 0 && videosReady < videosTotal && (
-            <span title="Caching cast videos for instant playback">
+            <span title="Caching cast videos for instant playback" className="max-sm:hidden">
               Caching video {videosReady}/{videosTotal}…
             </span>
           )}
@@ -1057,10 +1089,29 @@ export function TableReadPlayer({
         </div>
       )}
 
+      {/* Phones, visitors, a script with a read: the text is folded until asked for.
+          Not for the writer (they follow their own script line by line), and not on a
+          script with nothing to play (the text is then all there is). */}
+      {listenable && !isOwner && (
+        <button
+          type="button"
+          aria-expanded={scriptOpen}
+          aria-controls={scriptBoxId}
+          onClick={() => setScriptOpen((open) => !open)}
+          className="flex w-full items-center justify-between px-4 py-3 text-left text-sm text-taupe hover:bg-elevated sm:hidden"
+        >
+          <span>{scriptOpen ? "Hide the script" : "Read along with the script"}</span>
+          <span aria-hidden="true">{scriptOpen ? "▴" : "▾"}</span>
+        </button>
+      )}
+
       {/* SCRIPT — full text; the active line is highlighted and auto-scrolls. */}
       <div
+        id={scriptBoxId}
         ref={scriptScrollRef}
-        className="relative max-h-[50vh] overflow-y-auto bg-[#faf7ef] px-4 py-6 sm:px-8"
+        className={`relative max-h-[50vh] overflow-y-auto bg-[#faf7ef] px-4 py-6 sm:px-8 ${
+          listenable && !isOwner && !scriptOpen ? "max-sm:hidden" : ""
+        }`}
       >
         {rows.map((r, i) => {
           const isActive = i === active;

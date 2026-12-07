@@ -252,125 +252,160 @@ export default async function ScriptPage({
         />
       </div>
 
-      <div className="mt-6 flex gap-5">
-        {s.cover_image_url && (
-          <div className="relative h-48 w-32 shrink-0 overflow-hidden rounded-xl border border-tan bg-elevated sm:h-56 sm:w-[9.5rem]">
-            <Image
-              src={s.cover_image_url}
-              alt=""
-              fill
-              sizes="(min-width: 640px) 152px, 128px"
-              className="object-cover"
-            />
-          </div>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-brick">{s.genre}</span>
-            {statusLabel && (
-              <span className="rounded-full border border-brick/30 bg-brick/5 px-2.5 py-0.5 text-xs font-medium text-brick">
-                {statusLabel}
-              </span>
+      {/* On a phone the read comes straight after the title. The advert sends people
+          here to hear a script; on a phone they landed on the poster, the details, the
+          synopsis and the ratings, with Play a screen and a half down, and 8 in 100 of
+          them pressed it (Dec 2026). So below the `sm` width the poster shrinks, and the
+          details, synopsis, ratings and the demo's cast buttons move under the read and
+          its "Your turn" card (flex order only: on a computer the page is as it was, and
+          a screen reader reads it in the same order everywhere). */}
+      <div className="flex flex-col">
+        <div className="mt-6 flex gap-4 sm:gap-5">
+          {s.cover_image_url && (
+            <div className="relative h-[6.75rem] w-[4.5rem] shrink-0 overflow-hidden rounded-lg border border-tan bg-elevated sm:h-56 sm:w-[9.5rem] sm:rounded-xl">
+              <Image
+                src={s.cover_image_url}
+                alt=""
+                fill
+                sizes="(min-width: 640px) 152px, 72px"
+                className="object-cover"
+              />
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-brick">{s.genre}</span>
+              {statusLabel && (
+                <span className="rounded-full border border-brick/30 bg-brick/5 px-2.5 py-0.5 text-xs font-medium text-brick">
+                  {statusLabel}
+                </span>
+              )}
+            </div>
+            <h1 className="mt-1 font-slab text-3xl leading-tight sm:text-4xl">{s.title}</h1>
+            <p className="mt-2 text-taupe sm:mt-3">{s.logline}</p>
+            {writer?.username && (
+              <Link
+                href={`/u/${writer.username}`}
+                className="mt-2 inline-block text-sm text-muted hover:text-brick"
+              >
+                by {writer.display_name || writer.username}
+              </Link>
+            )}
+            {(formatLabel || s.page_count || ageLabel) && (
+              <div className="mt-3 hidden flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted sm:flex">
+                <ScriptFacts format={formatLabel} pages={s.page_count} age={ageLabel} />
+              </div>
+            )}
+            {s.copyright_reg_number && (
+              <div className="mt-2 hidden text-xs text-muted sm:block">
+                <span className="font-medium">Copyright:</span> {s.copyright_reg_number}
+              </div>
             )}
           </div>
-          <h1 className="mt-1 font-slab text-4xl leading-tight">{s.title}</h1>
-          <p className="mt-3 text-taupe">{s.logline}</p>
-          {writer?.username && (
-            <Link
-              href={`/u/${writer.username}`}
-              className="mt-2 inline-block text-sm text-muted hover:text-brick"
-            >
-              by {writer.display_name || writer.username}
-            </Link>
-          )}
-          {(formatLabel || s.page_count || ageLabel) && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted">
-              {formatLabel && <span>{formatLabel}</span>}
-              {s.page_count ? <span>{s.page_count} pages</span> : null}
-              {ageLabel && <span>Rated {ageLabel}</span>}
-            </div>
-          )}
-          {s.copyright_reg_number && (
-            <div className="mt-2 text-xs text-muted">
-              <span className="font-medium">Copyright:</span> {s.copyright_reg_number}
-            </div>
-          )}
         </div>
-      </div>
 
-      {s.synopsis && (
-        <p className="mt-5 whitespace-pre-line leading-relaxed text-ink/90">{s.synopsis}</p>
-      )}
+        <div className="max-sm:order-1">
+          {/* On a phone the details sit here, under the read, beside the synopsis. */}
+          {(formatLabel || s.page_count || ageLabel || s.copyright_reg_number || s.synopsis) && (
+            <div className="mt-10 sm:hidden">
+              <h2 className="font-slab text-lg">About this script</h2>
+              {(formatLabel || s.page_count || ageLabel) && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted">
+                  <ScriptFacts format={formatLabel} pages={s.page_count} age={ageLabel} />
+                </div>
+              )}
+              {s.copyright_reg_number && (
+                <div className="mt-2 text-xs text-muted">
+                  <span className="font-medium">Copyright:</span> {s.copyright_reg_number}
+                </div>
+              )}
+            </div>
+          )}
 
-      <div className="mt-4">
-        <StarRating
-          scriptId={s.id}
-          initialAvg={Number(s.rating_avg ?? 0)}
-          initialCount={s.rating_count ?? 0}
-        />
-      </div>
+          {s.synopsis && (
+            <p className="mt-5 whitespace-pre-line leading-relaxed text-ink/90 max-sm:mt-3">{s.synopsis}</p>
+          )}
 
-      {/* Demo hero CTA: casting is half the demo's pitch and how a line is said
-          is the other half, so offer both before the visitor has scrolled to
-          the player (both open the same picker). The demo's owner gets the
-          real lines editor, which is where this link used to sit, far below. */}
-      {(script as Script).slug === "booth-nine" && (
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <ChooseCastButton />
-          {isOwner ? (
-            <Link href={`/studio/${s.id}/lines`} className={EDIT_LINES_CLASS}>
-              {EDIT_LINES_LABEL}
-            </Link>
+          <div className="mt-4">
+            <StarRating
+              scriptId={s.id}
+              initialAvg={Number(s.rating_avg ?? 0)}
+              initialCount={s.rating_count ?? 0}
+            />
+          </div>
+        </div>
+
+        {/* Demo hero CTA: casting is half the demo's pitch and how a line is said
+            is the other half, so offer both before the visitor has scrolled to
+            the player (both open the same picker). The demo's owner gets the
+            real lines editor, which is where this link used to sit, far below.
+            On a phone they come after the read, with the details: the player has
+            its own Choose Cast, and Play has to be on the first screen. */}
+        {(script as Script).slug === "booth-nine" && (
+          <div className="mt-4 flex flex-wrap items-center gap-2 max-sm:order-1">
+            <ChooseCastButton />
+            {isOwner ? (
+              <Link href={`/studio/${s.id}/lines`} className={EDIT_LINES_CLASS}>
+                {EDIT_LINES_LABEL}
+              </Link>
+            ) : (
+              listenable && <AddEmotionsButton />
+            )}
+          </div>
+        )}
+
+        {/* Back from the payment page: the script is unlocked here, above the
+            read, where the writer is looking (the unlock panel is far below). */}
+        {isOwner && readable && <CheckoutReturn scriptId={s.id} unlocked={!!s.full_read_unlocked} />}
+
+        {/* The read comes first: it IS the product, and ad traffic used to have
+            to scroll past the cast, actor sign-up and live readings to find the
+            play button. */}
+        <div className="mt-6">
+          {isOwner && !readable ? (
+            // The writer gets a way forward, not the player's "hasn't been
+            // parsed yet" box with nothing to press.
+            <UnreadableScript scriptId={s.id} />
           ) : (
-            listenable && <AddEmotionsButton />
+            <TableReadPlayer
+              scriptId={(script as Script).id}
+              parsed={(script as Script).parsed_json}
+              voiceConfig={(script as Script).voice_config}
+              ambience={(script as Script).ambience_config ?? null}
+              canChangeVoices={
+                (script as Script).slug === "booth-nine" ||
+                user?.id === (script as Script).writer_id
+              }
+              isOwner={user?.id === (script as Script).writer_id}
+              listenable={listenable}
+              // The advert promises the visitor's own script read aloud and lands them on
+              // this one: say what it is, on the Play that starts it (phones).
+              startHint={
+                s.slug === "booth-nine" && !isOwner
+                  ? "Hear this sample scene, then hear your own script."
+                  : undefined
+              }
+            />
           )}
         </div>
-      )}
 
-      {/* Back from the payment page: the script is unlocked here, above the
-          read, where the writer is looking (the unlock panel is far below). */}
-      {isOwner && readable && <CheckoutReturn scriptId={s.id} unlocked={!!s.full_read_unlocked} />}
+        {/* Then the ask, while they've just heard it. */}
+        {user?.id !== (script as Script).writer_id && <WriterCTA signedIn={!!user} heard={listenable} />}
 
-      {/* The read comes first: it IS the product, and ad traffic used to have
-          to scroll past the cast, actor sign-up and live readings to find the
-          play button. */}
-      <div className="mt-6">
-        {isOwner && !readable ? (
-          // The writer gets a way forward, not the player's "hasn't been
-          // parsed yet" box with nothing to press.
-          <UnreadableScript scriptId={s.id} />
-        ) : (
-          <TableReadPlayer
-            scriptId={(script as Script).id}
-            parsed={(script as Script).parsed_json}
-            voiceConfig={(script as Script).voice_config}
-            ambience={(script as Script).ambience_config ?? null}
-            canChangeVoices={
-              (script as Script).slug === "booth-nine" ||
-              user?.id === (script as Script).writer_id
-            }
-            isOwner={user?.id === (script as Script).writer_id}
-            listenable={listenable}
+        {/* Download sits right under the player because that's where a writer who
+            just listened looks for it. It used to live only on the casting page —
+            a paying customer emailed that she couldn't find it at all. */}
+        {user?.id === s.writer_id && s.full_read_unlocked && readable && (
+          <ExportReadCard
+            scriptId={s.id}
+            title={s.title}
+            unlocked={!!s.full_read_unlocked}
+            pageCount={s.page_count ?? null}
+            spokenChars={spokenChars}
+            spokenLines={spokenLines}
           />
         )}
       </div>
-
-      {/* Then the ask, while they've just heard it. */}
-      {user?.id !== (script as Script).writer_id && <WriterCTA signedIn={!!user} heard={listenable} />}
-
-      {/* Download sits right under the player because that's where a writer who
-          just listened looks for it. It used to live only on the casting page —
-          a paying customer emailed that she couldn't find it at all. */}
-      {user?.id === s.writer_id && s.full_read_unlocked && readable && (
-        <ExportReadCard
-          scriptId={s.id}
-          title={s.title}
-          unlocked={!!s.full_read_unlocked}
-          pageCount={s.page_count ?? null}
-          spokenChars={spokenChars}
-          spokenLines={spokenLines}
-        />
-      )}
 
       <ScriptCast
         scriptId={s.id}
@@ -459,5 +494,24 @@ export default async function ScriptPage({
         </div>
       )}
     </main>
+  );
+}
+
+/** Format, length and age rating: shown in the title block, and on a phone under the read instead. */
+function ScriptFacts({
+  format,
+  pages,
+  age,
+}: {
+  format: string | null;
+  pages: number | null | undefined;
+  age: string | null;
+}) {
+  return (
+    <>
+      {format && <span>{format}</span>}
+      {pages ? <span>{pages} pages</span> : null}
+      {age && <span>Rated {age}</span>}
+    </>
   );
 }
