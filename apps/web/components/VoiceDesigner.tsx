@@ -6,10 +6,34 @@ import { getBrowserClient } from "@/lib/supabase/client";
 const NARRATOR = "__narrator__";
 type Preview = { generated_voice_id: string; audio_base_64: string; media_type: string };
 
-// Client-side daily regeneration cap (bounds preview-credit spend). The hard
-// per-script saved-voice cap is enforced server-side in the design-voice fn.
+// How many designs a writer gets in a day (a UTC day). The design-voice function
+// keeps the count that holds; the page keeps this copy so it can show how many
+// are left without asking. The per-script limit on saved voices is the function's too.
 const DAILY_DESIGNS = 15;
 const todayKey = () => `voicedesign:${new Date().toISOString().slice(0, 10)}`;
+
+/**
+ * What the function said when it refused by one of its own rules: who may design
+ * (403), which script (404), the day's limit (429). The library keeps a refusal's
+ * body out of `data` and hands the response back on the error, unread. Any other
+ * refusal is left alone: a 400 can carry ElevenLabs' own words, which are about
+ * Prelogue's account with it and not written for the writer.
+ */
+const OWN_RULES = [403, 404, 429];
+async function refusal(err: unknown): Promise<{ reason: string | null; limit: string | null }> {
+  const none = { reason: null, limit: null };
+  const res = (err as { context?: unknown } | null)?.context;
+  if (!(res instanceof Response) || !OWN_RULES.includes(res.status)) return none;
+  try {
+    const body = (await res.json()) as { error?: unknown; limit?: unknown } | null;
+    return {
+      reason: typeof body?.error === "string" && body.error ? body.error : null,
+      limit: typeof body?.limit === "string" ? body.limit : null,
+    };
+  } catch {
+    return none;
+  }
+}
 
 /**
  * ElevenLabs Voice Design — a writer describes a voice for a character in plain
@@ -60,6 +84,7 @@ export function VoiceDesigner({
     }
     setError(null);
     setLoading(true);
+    const had = { previews, selected };
     setPreviews([]);
     setSelected(null);
     const { data, error: err } = await supabase.functions.invoke("design-voice", {
@@ -67,7 +92,17 @@ export function VoiceDesigner({
     });
     setLoading(false);
     if (err || data?.error) {
-      setError(data?.error ?? "Couldn't generate previews. Try again.");
+      // No new takes came: the ones that were on the screen stay, and can still be saved.
+      setPreviews(had.previews);
+      setSelected(had.selected);
+      const said = err ? await refusal(err) : null;
+      // The function's count says today's designs are used (another browser, or
+      // this one's own count cleared): show none left here too.
+      if (said?.limit === "writer") {
+        setUsedToday(DAILY_DESIGNS);
+        localStorage.setItem(todayKey(), String(DAILY_DESIGNS));
+      }
+      setError(data?.error ?? said?.reason ?? "Couldn't generate previews. Try again.");
       return;
     }
     const n = usedToday + 1;
@@ -113,7 +148,8 @@ export function VoiceDesigner({
     });
     setSaving(false);
     if (err || data?.error || !data?.voice_id) {
-      setError(data?.error ?? "Couldn't save the voice. Try again.");
+      const said = err ? await refusal(err) : null;
+      setError(data?.error ?? said?.reason ?? "Couldn't save the voice. Try again.");
       return;
     }
     audioRef.current?.pause();
