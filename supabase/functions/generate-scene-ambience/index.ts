@@ -1,5 +1,5 @@
-// Generate a scene's background bed: MUSIC (Eleven Music, instrumental score)
-// or SFX (Sound Effects v2, seamless ambient loop). Writer-gated — generation
+// Generate a scene's background bed: MUSIC (Eleven Music v2.5, instrumental
+// score) or SFX (Sound Effects v3, seamless ambient loop). Writer-gated — generation
 // spends real ElevenLabs credits (music ≈ 900/min, sfx = 40/sec), so unlike
 // voice re-casting there is NO demo exception; visitors only ever play back
 // what the writer saved.
@@ -26,6 +26,15 @@ const SFX_MIN_MS = 5_000;
 const SFX_MAX_MS = 30_000; // sound-generation hard cap
 const PROMPT_MAX = 500;
 
+// The model is always named. Both endpoints still default to a model ElevenLabs
+// is removing (music_v1 on 2027-01-31, eleven_text_to_sound_v2 on 2027-03-01),
+// so a request that leaves model_id out stops working on those dates.
+const MUSIC_MODEL = "music_v2_5";
+const SFX_MODEL = "eleven_text_to_sound_v3";
+// What every bed here has been stored as. The reference lists it for both
+// endpoints; the music models after v1 make 48 kHz audio of their own accord.
+const OUTPUT_FORMAT = "mp3_44100_128";
+
 const clampNum = (v: unknown, d: number, lo: number, hi: number) =>
   Math.min(hi, Math.max(lo, typeof v === "number" && isFinite(v) ? v : d));
 
@@ -41,6 +50,25 @@ const json = (body: unknown, status = 200) =>
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+
+type Made = { ok: true; audio: Uint8Array } | { ok: false; status: number; detail: string };
+
+/** One generation request: the audio, or the provider's refusal as text. */
+async function requestAudio(url: string, key: string, body: unknown): Promise<Made> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "xi-api-key": key,
+      "Content-Type": "application/json",
+      Accept: "audio/mpeg",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    return { ok: false, status: res.status, detail: await res.text().catch(() => "") };
+  }
+  return { ok: true, audio: new Uint8Array(await res.arrayBuffer()) };
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -116,49 +144,51 @@ Deno.serve(async (req) => {
     const cached = (existing ?? []).some((o) => o.name === filename);
 
     if (!cached) {
-      let res: Response;
+      let made: Made;
       if (kind === "music") {
-        res = await fetch(`${ELEVENLABS_BASE}/music?output_format=mp3_44100_128`, {
-          method: "POST",
-          headers: {
-            "xi-api-key": ELEVENLABS_API_KEY,
-            "Content-Type": "application/json",
-            Accept: "audio/mpeg",
-          },
-          body: JSON.stringify({
-            prompt: cleanPrompt,
-            music_length_ms: ms,
-            force_instrumental: true, // a bed under dialogue must never sing
-          }),
-        });
+        const body = {
+          prompt: cleanPrompt,
+          music_length_ms: ms,
+          force_instrumental: true, // a bed under dialogue must never sing
+          model_id: MUSIC_MODEL,
+        };
+        made = await requestAudio(
+          `${ELEVENLABS_BASE}/music?output_format=${OUTPUT_FORMAT}`,
+          ELEVENLABS_API_KEY,
+          body
+        );
+        // Should the provider refuse this format for the model (a refusal makes
+        // no audio and costs nothing), take the model's own MP3 rather than
+        // fail: the player and the video mix read either.
+        if (
+          !made.ok &&
+          (made.status === 400 || made.status === 422) &&
+          /output_format|mp3_44100/i.test(made.detail)
+        ) {
+          console.warn(
+            `ambience music: ${OUTPUT_FORMAT} refused for ${MUSIC_MODEL} (${made.status}); asking for the model's own format`
+          );
+          made = await requestAudio(`${ELEVENLABS_BASE}/music`, ELEVENLABS_API_KEY, body);
+        }
       } else {
-        res = await fetch(
-          `${ELEVENLABS_BASE}/sound-generation?output_format=mp3_44100_128`,
+        made = await requestAudio(
+          `${ELEVENLABS_BASE}/sound-generation?output_format=${OUTPUT_FORMAT}`,
+          ELEVENLABS_API_KEY,
           {
-            method: "POST",
-            headers: {
-              "xi-api-key": ELEVENLABS_API_KEY,
-              "Content-Type": "application/json",
-              Accept: "audio/mpeg",
-            },
-            body: JSON.stringify({
-              text: cleanPrompt,
-              duration_seconds: ms / 1000,
-              loop: true, // seamless loop for room tone / weather beds
-              model_id: "eleven_text_to_sound_v2",
-            }),
+            text: cleanPrompt,
+            duration_seconds: ms / 1000,
+            loop: true, // seamless loop for room tone / weather beds
+            model_id: SFX_MODEL,
           }
         );
       }
-      if (!res.ok) {
-        const detail = await res.text().catch(() => "");
-        console.error(`ambience ${kind} TTS ${res.status}: ${detail.slice(0, 300)}`);
-        return json({ error: `Generation failed (${res.status})` }, 502);
+      if (!made.ok) {
+        console.error(`ambience ${kind} TTS ${made.status}: ${made.detail.slice(0, 300)}`);
+        return json({ error: `Generation failed (${made.status})` }, 502);
       }
-      const audio = new Uint8Array(await res.arrayBuffer());
       const { error: upErr } = await supabase.storage
         .from(BUCKET)
-        .upload(path, audio, { contentType: "audio/mpeg", upsert: true });
+        .upload(path, made.audio, { contentType: "audio/mpeg", upsert: true });
       if (upErr) {
         console.error("ambience upload error:", upErr.message);
         return json({ error: "Couldn't store the audio" }, 500);
