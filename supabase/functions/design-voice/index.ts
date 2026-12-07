@@ -19,6 +19,18 @@ const chars = (text: string) => [...text];
 // "A generation for this preview is already in progress. Retry the request."
 const BUSY_TRIES = 3;
 const BUSY_WAIT_MS = 1500;
+// The daily limits on previews. A preview costs its sample text's characters at
+// ElevenLabs and nothing to the writer, and an account costs nothing to make,
+// so the count is kept in the database (migration voice_design_previews), not
+// in the browser, and the whole site has a limit of its own. A day is a UTC
+// day, as the page counts it, and PREVIEWS_A_DAY is the page's own number.
+const PREVIEWS_A_DAY = 15;
+const SITE_PREVIEWS_A_DAY = 60;
+/** The record, in the owner's notifications, that the site's limit was reached. */
+const LIMIT_TYPE = "voice_design_limit";
+
+// deno-lint-ignore no-explicit-any
+type Admin = any;
 
 function json(obj: unknown, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -61,11 +73,111 @@ function refusalText(body: Record<string, unknown> | null, fallback: string): st
 }
 
 /**
+ * A place in today's count for one preview, taken before ElevenLabs is asked.
+ * The database gives the place or says which limit is reached, one request at a
+ * time, so requests arriving together cannot both take the last one. If the
+ * count cannot be kept (its SQL not yet run, the database not answering), the
+ * preview goes ahead uncounted, as every preview did before there was a count,
+ * and the log says so.
+ */
+async function takePlace(
+  admin: Admin,
+  userId: string
+): Promise<{ id: string | null; refused: "writer" | "site" | null }> {
+  try {
+    const { data, error } = await admin.rpc("claim_voice_design_preview", {
+      p_user: userId,
+      p_user_cap: PREVIEWS_A_DAY,
+      p_site_cap: SITE_PREVIEWS_A_DAY,
+    });
+    if (!error && data?.ok === true) return { id: typeof data.id === "string" ? data.id : null, refused: null };
+    if (!error && data?.ok === false) return { id: null, refused: data.limit === "site" ? "site" : "writer" };
+    console.warn(
+      "design-voice: previews are not being counted:",
+      String(error?.code ?? ""),
+      String(error?.message ?? "no answer").slice(0, 160)
+    );
+  } catch (err) {
+    console.warn("design-voice: previews are not being counted:", String((err as Error)?.message ?? err).slice(0, 160));
+  }
+  return { id: null, refused: null };
+}
+
+/** No takes came of the request, and not because it was refused: its place goes back. */
+async function giveBack(admin: Admin, id: string | null): Promise<void> {
+  if (!id) return;
+  try {
+    const { error } = await admin.from("voice_design_previews").delete().eq("id", id);
+    if (error) console.warn("design-voice: a place was not given back:", String(error.message ?? "").slice(0, 120));
+  } catch (err) {
+    console.warn("design-voice: a place was not given back:", String((err as Error)?.message ?? err).slice(0, 120));
+  }
+}
+
+/**
+ * A request ElevenLabs refused keeps its place, so that a description it will
+ * not take cannot be sent without end. One it was too busy for (409, 429) or
+ * could not answer gives the place back.
+ */
+const wasRefused = (status: number) => status >= 400 && status < 500 && status !== 409 && status !== 429;
+
+/** When the count starts again, in words. */
+function untilTomorrow(now = Date.now()): string {
+  const next = new Date(now);
+  next.setUTCHours(24, 0, 0, 0);
+  const hours = Math.ceil((next.getTime() - now) / 3_600_000);
+  return hours <= 1 ? "in about an hour" : `in about ${hours} hours`;
+}
+
+/**
+ * The site's limit was reached: the owner is told, once a day (requests refused
+ * in the same instant can each write the note before any of them sees one). It
+ * means a very busy day or somebody making accounts to ask for previews, and
+ * either is worth knowing. Whatever happens here, the writer's answer is the same.
+ */
+async function noteSiteLimit(admin: Admin): Promise<void> {
+  try {
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    const { count, error } = await admin
+      .from("notifications")
+      .select("id", { count: "exact", head: true })
+      .eq("type", LIMIT_TYPE)
+      .gte("created_at", today.toISOString());
+    if (error || (count ?? 0) > 0) return;
+    // The owner's account: the first made, should there ever be two.
+    const { data: owner } = await admin
+      .from("users")
+      .select("id")
+      .eq("is_admin", true)
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (!owner?.id) return;
+    const { error: unwritten } = await admin.from("notifications").insert({
+      user_id: owner.id,
+      type: LIMIT_TYPE,
+      payload: {
+        message:
+          `Voice design reached its limit for the day (${SITE_PREVIEWS_A_DAY} previews for the whole site, ` +
+          `${PREVIEWS_A_DAY} for any one writer). Writers who asked after that were told when they can design again; ` +
+          "ElevenLabs was not asked for anything more.",
+      },
+    });
+    if (unwritten) console.error("design-voice: could not note the limit:", String(unwritten.message ?? "").slice(0, 120));
+  } catch (err) {
+    console.error("design-voice: could not note the limit:", String((err as Error)?.message ?? err).slice(0, 120));
+  }
+}
+
+/**
  * ElevenLabs Voice Design — writers craft a custom voice for a character from a
  * text prompt. Two actions:
  *   preview: { action:"preview", description }  -> { previews:[{generated_voice_id, audio_base_64, media_type}], text }
- *   create:  { action:"create", name, description, generated_voice_id } -> { voice_id, name }
- * Writer-gated (the caller must have the 'writer' role).
+ *   create:  { action:"create", name, description, generated_voice_id, script_id, character } -> { voice_id, name }
+ * Writer-gated (the caller must have the 'writer' role). Previews are counted:
+ * so many a day for a writer and for the whole site (429 past either). A voice
+ * is saved only onto the caller's own script (an admin: onto any).
  */
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
@@ -119,7 +231,7 @@ Deno.serve(async (req) => {
     }
 
     // Designing (preview / create) is writer-gated.
-    const { data: profile } = await admin.from("users").select("roles").eq("id", user.id).single();
+    const { data: profile } = await admin.from("users").select("roles, is_admin").eq("id", user.id).single();
     if (!((profile?.roles as string[] | null) ?? []).includes("writer")) {
       return json({ error: "Designing voices is a writer feature. Add the Writer role to your profile." }, 403);
     }
@@ -133,13 +245,43 @@ Deno.serve(async (req) => {
       if (length > DESCRIPTION_MAX) {
         return json({ error: "That description is too long. Keep it to 1,000 characters." }, 400);
       }
-      const r = await elPost(`${EL}/design`, ELEVENLABS_API_KEY, {
-        voice_description: description,
-        model_id: DESIGN_MODEL,
-        auto_generate_text: true,
-      });
-      if (!r.ok) return json({ error: refusalText(r.body, "Voice design failed") }, 400);
+
+      const place = await takePlace(admin, user.id);
+      if (place.refused === "writer") {
+        return json(
+          {
+            error: `You've reached today's design limit (${PREVIEWS_A_DAY}). You can design again ${untilTomorrow()}.`,
+            limit: "writer",
+          },
+          429
+        );
+      }
+      if (place.refused === "site") {
+        console.error("design-voice: the site's preview limit is reached; ElevenLabs was not asked");
+        await noteSiteLimit(admin);
+        return json(
+          { error: `Voice design is at its limit for today. You can design again ${untilTomorrow()}.`, limit: "site" },
+          429
+        );
+      }
+
+      let r: Awaited<ReturnType<typeof elPost>>;
+      try {
+        r = await elPost(`${EL}/design`, ELEVENLABS_API_KEY, {
+          voice_description: description,
+          model_id: DESIGN_MODEL,
+          auto_generate_text: true,
+        });
+      } catch (err) {
+        await giveBack(admin, place.id);
+        throw err;
+      }
+      if (!r.ok) {
+        if (!wasRefused(r.status)) await giveBack(admin, place.id);
+        return json({ error: refusalText(r.body, "Voice design failed") }, 400);
+      }
       const takes = Array.isArray(r.body?.previews) ? (r.body.previews as Record<string, unknown>[]) : [];
+      if (!takes.length) await giveBack(admin, place.id);
       const previews = takes.map((p) => ({
         generated_voice_id: p.generated_voice_id,
         audio_base_64: p.audio_base_64,
@@ -156,6 +298,16 @@ Deno.serve(async (req) => {
       const character = String(body.character ?? "");
       if (!name || !generated_voice_id || !script_id) {
         return json({ error: "name, generated_voice_id and script_id required" }, 400);
+      }
+
+      // Only the script's writer designs its voices (an admin too: they look
+      // after the house scripts). Asked before ElevenLabs is asked for anything
+      // and before a row is read or changed: without it any writer could save a
+      // voice onto any script, and saving over a role deletes the voice it had.
+      const { data: script } = await admin.from("scripts").select("writer_id").eq("id", script_id).single();
+      if (!script) return json({ error: "Script not found" }, 404);
+      if (script.writer_id !== user.id && !profile?.is_admin) {
+        return json({ error: "Only the script's writer can design its voices." }, 403);
       }
 
       // Per-script cap. Re-designing a role that already has a custom voice is a
