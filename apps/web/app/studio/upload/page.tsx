@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { deleteScript } from "@/lib/deleteScript";
 import { GENRES } from "@/lib/constants";
 import { useRoles } from "@/lib/useRoles";
 import { ScriptDetailsForm, type ScriptDetailsValues } from "@/components/ScriptDetailsForm";
@@ -144,7 +145,7 @@ export default function UploadPage() {
         // Their file can't be read (a scan, a password…). Say exactly why, and
         // leave nothing behind: an unreadable script in the studio is a dead
         // end that someone once unlocked and tried to export.
-        if (!outcome.discarded) await supabase.rpc("delete_script", { p_script_id: scriptId });
+        if (!outcome.discarded) await deleteScript(supabase, scriptId);
         throw new Error(outcome.message);
       }
 

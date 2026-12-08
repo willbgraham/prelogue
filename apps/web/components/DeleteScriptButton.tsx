@@ -3,10 +3,12 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { deleteScript } from "@/lib/deleteScript";
 
 /**
  * Owner-only permanent delete. Requires typing the title to confirm, then calls
  * the ownership-checked `delete_script` RPC (safe FK cascade) and returns to Studio.
+ * The voices designed for the script are freed at ElevenLabs behind it (lib/deleteScript).
  */
 export function DeleteScriptButton({ scriptId, title }: { scriptId: string; title: string }) {
   const router = useRouter();
@@ -19,7 +21,7 @@ export function DeleteScriptButton({ scriptId, title }: { scriptId: string; titl
   async function doDelete() {
     setBusy(true);
     setError(null);
-    const { error } = await supabase.rpc("delete_script", { p_script_id: scriptId });
+    const { error } = await deleteScript(supabase, scriptId);
     if (error) {
       setError(error.message);
       setBusy(false);

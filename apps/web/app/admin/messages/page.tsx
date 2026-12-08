@@ -79,6 +79,7 @@ export default function AdminMessagesPage() {
         <Link href="/admin/moderation" className="text-taupe hover:text-brick">Moderation</Link>
         <Link href="/admin/live" className="text-taupe hover:text-brick">Live readings</Link>
         <Link href="/admin/renders" className="text-taupe hover:text-brick">Daily renders</Link>
+        <Link href="/admin/voices" className="text-taupe hover:text-brick">Voices</Link>
       </div>
 
       <div className="mt-5 flex flex-wrap items-end justify-between gap-3">

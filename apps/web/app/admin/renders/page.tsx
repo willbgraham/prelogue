@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { deleteScript } from "@/lib/deleteScript";
 import { VoicePicker } from "@/components/VoicePicker";
 import { AmbienceManager } from "@/components/AmbienceManager";
 import type { AmbienceConfig, ParsedScript, VoiceConfig } from "@/lib/shared";
@@ -242,7 +243,7 @@ export default function AdminRendersPage() {
   }
   async function del(r: Render) {
     if (!confirm("Delete this scene and its video? This can't be undone.")) return;
-    await supabase.rpc("delete_script", { p_script_id: r.script_id });
+    await deleteScript(supabase, r.script_id);
     await supabase.from("daily_renders").delete().eq("script_id", r.script_id);
     load();
   }
@@ -258,6 +259,7 @@ export default function AdminRendersPage() {
         <Link href="/admin/moderation" className="text-taupe hover:text-brick">Moderation</Link>
         <Link href="/admin/live" className="text-taupe hover:text-brick">Live readings</Link>
         <Link href="/admin/renders" className="font-medium text-brick">Daily renders</Link>
+        <Link href="/admin/voices" className="text-taupe hover:text-brick">Voices</Link>
       </div>
       <div className="mt-5 flex items-center justify-between gap-3">
         <div>

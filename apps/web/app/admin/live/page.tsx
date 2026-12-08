@@ -111,6 +111,7 @@ export default function AdminLivePage() {
         <Link href="/admin/moderation" className="text-taupe hover:text-brick">Moderation</Link>
         <Link href="/admin/live" className="font-medium text-brick">Live readings</Link>
         <Link href="/admin/renders" className="text-taupe hover:text-brick">Daily renders</Link>
+        <Link href="/admin/voices" className="text-taupe hover:text-brick">Voices</Link>
       </div>
       <h1 className="mt-5 font-slab text-3xl">Live readings</h1>
       <p className="mt-1 text-sm text-taupe">
