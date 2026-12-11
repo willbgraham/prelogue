@@ -5,7 +5,6 @@ import Link from "next/link";
 import {
   announceReadChanged,
   buildRows,
-  prepareVoiceCues,
   unvoicedMessage,
   DEFAULT_AMBIENCE_VOLUME,
 } from "@/lib/shared";
@@ -13,6 +12,7 @@ import type { AmbienceConfig, ParsedScript, VoiceCueEntry, VoiceConfig } from "@
 import type { VoiceFailReason } from "@/lib/shared/voiceCues";
 import { getBrowserClient } from "@/lib/supabase/client";
 import { signPathsCached } from "@/lib/shared/signedUrlCache";
+import { isVoiceable, VoicingSession, type VoicingState } from "@/lib/voicingSession";
 
 // How many cast video clips to hold warm ahead of the playhead.
 const PRELOAD_WINDOW = 4;
@@ -71,6 +71,18 @@ function claimPlaybackAudioSession() {
     /* unsupported — the "No sound?" hint in the player bar is the fallback */
   }
 }
+
+/**
+ * 50 ms of silence, played inside the tap on Play. iOS lets an <audio> play
+ * from code only once a tap has played it, and the first line now plays when
+ * its run is voiced, which can be a minute after the tap that asked for it.
+ */
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACA" +
+  "gICA".repeat(133);
+
+/** Which voicing a choice of voices belongs to: the voices chosen here, else the script's own. */
+const voicesKey = (cfg: VoiceConfig | null) => (cfg ? JSON.stringify(cfg) : "default");
 
 /**
  * Manifest-driven table-read player. Walks the voiced rows (buildRows), plays
@@ -189,8 +201,22 @@ export function TableReadPlayer({
   const previewMaxIdxRef = useRef(Infinity);
 
   const [ready, setReady] = useState(false);
-  const [preparing, setPreparing] = useState(false);
-  const [progress, setProgress] = useState(0);
+  // The read's voicing for the voices now chosen (lib/voicingSession). One per
+  // page: Play pressed again, or the same voices applied again, joins it.
+  const sessionRef = useRef<VoicingSession | null>(null);
+  const [voicing, setVoicing] = useState<VoicingState | null>(null);
+  // The price check before anything is voiced: "Checking…", one at a time.
+  const [checking, setChecking] = useState(false);
+  const startingRef = useRef(false);
+  const startGenRef = useRef(0);
+  // The row the playhead waits at for its line to be voiced, and how many
+  // lines before it are still to be voiced.
+  const waitingRef = useRef<number | null>(null);
+  const [waitingAt, setWaitingAt] = useState<number | null>(null);
+  const [aheadOfWait, setAheadOfWait] = useState(0);
+  const spendAnswerRef = useRef<((go: boolean) => void) | null>(null);
+  const wakeRef = useRef<WakeLockSentinel | null>(null);
+  const primedRef = useRef(false);
   const [active, setActive] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [reveal, setReveal] = useState(0);
@@ -217,6 +243,7 @@ export function TableReadPlayer({
     needed: number;
     balance: number;
     go: () => void;
+    cancel: () => void;
   } | null>(null);
   // Playback reached the paywall preview boundary on a locked script → show an
   // "unlock to continue" card instead of silently skipping the rest.
@@ -483,13 +510,59 @@ export function TableReadPlayer({
     playingRef.current = playing;
   }, [playing]);
 
+  // The screen stays awake while the read plays or waits for its next lines: a
+  // phone that locks stops the page, and the voicing with it. Where a browser
+  // refuses (battery saver) or can't, nothing else changes.
+  const holdWake = useCallback(async () => {
+    if (wakeRef.current || typeof document === "undefined") return;
+    if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (!playingRef.current || wakeRef.current) {
+        void sentinel.release().catch(() => {});
+        return;
+      }
+      wakeRef.current = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (wakeRef.current === sentinel) wakeRef.current = null;
+      });
+    } catch {
+      /* refused or unsupported: the screen may sleep */
+    }
+  }, []);
+
+  const dropWake = useCallback(() => {
+    const sentinel = wakeRef.current;
+    wakeRef.current = null;
+    if (sentinel) void sentinel.release().catch(() => {});
+  }, []);
+
   const stop = useCallback(() => {
     playingRef.current = false;
     setPlaying(false);
+    waitingRef.current = null;
+    setWaitingAt(null);
     audioRef.current?.pause();
     videoRef.current?.pause();
     ambienceRef.current?.pause();
-  }, []);
+    dropWake();
+  }, [dropWake]);
+
+  // Lines before row `pos` still to be voiced (voicing goes in script order, so
+  // they come first).
+  const stillToVoiceBefore = useCallback(
+    (pos: number) => {
+      const cues = manifestRef.current;
+      const session = sessionRef.current;
+      let n = 0;
+      for (let i = 0; i < pos && i < rows.length; i++) {
+        const r = rows[i];
+        if (!cues.has(r.elementIndex) && isVoiceable(r) && session?.gapAction(r) === "wait") n++;
+      }
+      return n;
+    },
+    [rows]
+  );
 
   const playRow = useCallback(
     async (pos: number) => {
@@ -502,6 +575,8 @@ export function TableReadPlayer({
       setReveal(0);
       setNeedsTap(false);
       setPreviewStop(false);
+      waitingRef.current = null;
+      setWaitingAt(null);
 
       const row = rows[pos];
       syncAmbience(row.sceneIndex);
@@ -529,6 +604,7 @@ export function TableReadPlayer({
           playingRef.current = false;
           setPlaying(false);
           setNeedsTap(true);
+          dropWake();
         }
         return;
       }
@@ -538,15 +614,34 @@ export function TableReadPlayer({
       video?.pause();
       const cue = manifestRef.current.get(row.elementIndex);
 
-      // No audio for this line. If we've crossed the paywall preview boundary on
-      // a locked script, stop with an "unlock to continue" card instead of
-      // silently walking the rest of the (unvoiced) script.
       if (!audio || !cue?.signedUrl) {
+        // Not voiced yet while the read is being voiced: wait here. The session
+        // plays it when its run lands (onCues), or says why it can't.
+        const session = sessionRef.current;
+        const gap = audio && !cue && session ? session.gapAction(row) : "skip";
+        if (gap === "wait") {
+          waitingRef.current = pos;
+          setWaitingAt(pos);
+          setAheadOfWait(stillToVoiceBefore(pos));
+          return;
+        }
         setReveal(row.text.length);
+        // Past the free taste on a locked script: stop with an "unlock to
+        // continue" card instead of silently walking the rest of the script.
         if (lockedRef.current && row.elementIndex > previewMaxIdxRef.current) {
           playingRef.current = false;
           setPlaying(false);
           setPreviewStop(true);
+          dropWake();
+          return;
+        }
+        // The edge of what is voiced, and the voicing can't go on by itself (out
+        // of credits, signed out, or it stopped short): stop here, under the note
+        // that says why, rather than walk the rest of the read in silence.
+        if (gap === "stop") {
+          playingRef.current = false;
+          setPlaying(false);
+          dropWake();
           return;
         }
         // A one-off gap (e.g. a single line that failed to generate): move on.
@@ -564,10 +659,17 @@ export function TableReadPlayer({
         playingRef.current = false;
         setPlaying(false);
         setNeedsTap(true);
+        dropWake();
       }
     },
-    [rows, stop, syncAmbience, preloadClips]
+    [rows, stop, syncAmbience, preloadClips, stillToVoiceBefore, dropWake]
   );
+
+  // The session's callbacks outlive a render: they reach playRow through this.
+  const playRowRef = useRef(playRow);
+  useEffect(() => {
+    playRowRef.current = playRow;
+  }, [playRow]);
 
   // Media events (AI audio AND the actor clip video): type the line ∝ playback,
   // advance on end. Whichever element is playing fires these.
@@ -576,6 +678,7 @@ export function TableReadPlayer({
     const video = videoRef.current;
     const onTime = (e: Event) => {
       const m = e.currentTarget as HTMLMediaElement;
+      if (m.src === SILENT_WAV) return; // the tap's silence, not a line
       // Honor a cast clip's trim-end: stop early and advance to the next line.
       if (clipEndRef.current != null && m.currentTime >= clipEndRef.current) {
         clipEndRef.current = null;
@@ -588,7 +691,8 @@ export function TableReadPlayer({
         setReveal(Math.ceil(row.text.length * (m.currentTime / m.duration)));
       }
     };
-    const onEnded = () => {
+    const onEnded = (e: Event) => {
+      if ((e.currentTarget as HTMLMediaElement).src === SILENT_WAV) return;
       const row = rows[activeRef.current];
       if (row) setReveal(row.text.length);
       if (playingRef.current) playRow(activeRef.current + 1);
@@ -605,60 +709,234 @@ export function TableReadPlayer({
     };
   }, [rows, playRow]);
 
-  const ensureReady = useCallback(async () => {
-    // Re-generate whenever the chosen voices change (keyed on the override).
-    const key = overrideRef.current ? JSON.stringify(overrideRef.current) : "default";
-    if (preparedKeyRef.current === key) {
-      setReady(true); // already prepared (e.g. a cast-only re-apply)
-      return true;
-    }
-    setPreparing(true);
-    setError(null);
-    setGenWarn(null);
-    setStandInNote(null);
-    setPreviewStop(false);
+  // Inside the tap that asks for the read (see SILENT_WAV). Once is enough.
+  const primeAudio = useCallback(() => {
+    const a = audioRef.current;
+    if (!a || primedRef.current) return;
+    claimPlaybackAudioSession();
     try {
+      a.src = SILENT_WAV;
+      void a
+        .play()
+        .then(() => {
+          primedRef.current = true;
+          if (a.src === SILENT_WAV) a.pause();
+        })
+        .catch(() => {});
+    } catch {
+      /* nothing primed: "Tap to play the audio" is still there if a browser asks */
+    }
+  }, []);
+
+  const startPlayback = useCallback(
+    (pos: number) => {
+      playingRef.current = true;
+      setPlaying(true);
+      void holdWake();
+      void playRow(pos);
+    },
+    [playRow, holdWake]
+  );
+
+  /** What voicing the read will cost (the whole read), and where its manifest is. Best effort. */
+  const priceRead = useCallback(
+    async (cfg: VoiceConfig | null) => {
       const client = getBrowserClient();
-      const m = await prepareVoiceCues(client, scriptId, {
-        onProgress: setProgress,
-        voiceConfig: overrideRef.current ?? undefined,
-        onResult: (r) => {
-          lockedRef.current = r.locked;
-          const missing = r.failed + r.remaining;
-          setGenWarn(missing > 0 ? { missing, reason: r.failedReason } : null);
-          setStandInNote(
-            (r.standIns ?? 0) > 0 ? { lines: r.standIns ?? 0, roles: r.standInRoles ?? [] } : null
-          );
+      const ask = () =>
+        client.functions.invoke("generate-voice-cues", {
+          body: { script_id: scriptId, dry_run: true, ...(cfg ? { voice_config: cfg } : {}) },
+        });
+      try {
+        let { data, error } = await ask();
+        // A sign-in that ran out: renew it and ask again, so an expired session
+        // never skips the price and goes straight to spending.
+        if ((error as { context?: { status?: number } } | null)?.context?.status === 401) {
+          const { data: renewed } = await client.auth.refreshSession();
+          if (renewed?.session) ({ data, error } = await ask());
+        }
+        const priced = data as {
+          credits_needed?: number;
+          credits_to_finish?: number;
+          balance?: number;
+          manifest_path?: string;
+        } | null;
+        return {
+          // The whole read, not only its first run of 80 lines (credits_needed):
+          // a writer was told "5 credits" for a read that took 29.
+          needed: Number(priced?.credits_to_finish ?? priced?.credits_needed ?? 0),
+          balance: Number(priced?.balance ?? 0),
+          manifestPath: typeof priced?.manifest_path === "string" ? priced.manifest_path : null,
+        };
+      } catch {
+        return { needed: 0, balance: 0, manifestPath: null }; // never block playback on pricing
+      }
+    },
+    [scriptId]
+  );
+
+  /** "This will use N credits": true on Generate; false on Cancel, or when a newer question replaces it. */
+  const askToSpend = useCallback(
+    (needed: number, balance: number) =>
+      new Promise<boolean>((resolve) => {
+        spendAnswerRef.current?.(false);
+        const answer = (go: boolean) => {
+          if (spendAnswerRef.current !== answer) return;
+          spendAnswerRef.current = null;
+          setConfirmSpend(null);
+          resolve(go);
+        };
+        spendAnswerRef.current = answer;
+        setConfirmSpend({ needed, balance, go: () => answer(true), cancel: () => answer(false) });
+      }),
+    []
+  );
+
+  /** Start voicing the read for these voices. A voicing for other voices stops at the end of its run. */
+  const beginVoicing = useCallback(
+    (key: string, cfg: VoiceConfig | null, manifestPath: string | null) => {
+      sessionRef.current?.cancel();
+      manifestRef.current = new Map();
+      lockedRef.current = false;
+      previewMaxIdxRef.current = Infinity;
+      setError(null);
+      setGenWarn(null);
+      setStandInNote(null);
+      setCreditWall(null);
+      setPreviewStop(false);
+      const session: VoicingSession = new VoicingSession(key, {
+        client: getBrowserClient(),
+        scriptId,
+        voiceConfig: cfg,
+        voicesInForce: cfg ?? voiceConfig ?? null,
+        rows,
+        manifestPath,
+        onCues: (cues) => {
+          if (sessionRef.current !== session) return;
+          manifestRef.current = cues;
+          // Waiting at the edge? Its line may have just been voiced.
+          const w = waitingRef.current;
+          if (w !== null && playingRef.current) void playRowRef.current(w);
+        },
+        onWait: () => {
+          // Another tab or the export card is voicing this read: its lines count too.
+          if (waitingRef.current !== null) session.refreshIfOlderThan(15000);
+        },
+        onChange: (st) => {
+          if (sessionRef.current !== session) return;
+          setVoicing(st);
+          if (st.locked !== null) lockedRef.current = st.locked;
+          if (st.phase === "running") setCreditWall(null);
+          if (st.phase === "credits") setCreditWall({ needed: st.needed, balance: st.balance });
+          if (st.phase === "done") {
+            // Highest voiced element index; past it on a locked script is the
+            // paywall. A locked script voices nothing for a visitor, so an empty
+            // manifest on a locked script gates from the very first row (-1).
+            const cues = manifestRef.current;
+            let maxIdx = -1;
+            for (const k of cues.keys()) if (k > maxIdx) maxIdx = k;
+            previewMaxIdxRef.current = cues.size > 0 ? maxIdx : lockedRef.current ? -1 : Infinity;
+            const r = st.result;
+            const missing = r ? r.failed + r.remaining : 0;
+            setGenWarn(missing > 0 ? { missing, reason: r?.failedReason } : null);
+            setStandInNote(
+              r && (r.standIns ?? 0) > 0 ? { lines: r.standIns ?? 0, roles: r.standInRoles ?? [] } : null
+            );
+          }
+          if (st.phase !== "running") {
+            // Lines were voiced: what the export card says the read needs is out of date.
+            announceReadChanged();
+            // Waiting at the edge and the voicing has stopped: play on, pass over, or stop.
+            const w = waitingRef.current;
+            if (w !== null && playingRef.current) void playRowRef.current(w);
+          }
         },
       });
-      manifestRef.current = m;
-      announceReadChanged(); // lines were just voiced: the export card's note is out of date
-      // Highest voiced element index; past it on a locked script is the paywall.
-      // A locked script now voices NOTHING (no free preview), so an empty
-      // manifest on a locked script gates from the very first row (-1).
-      let maxIdx = -1;
-      for (const k of m.keys()) if (k > maxIdx) maxIdx = k;
-      previewMaxIdxRef.current = m.size > 0 ? maxIdx : lockedRef.current ? -1 : Infinity;
+      sessionRef.current = session;
       preparedKeyRef.current = key;
+      setVoicing(session.state);
       setReady(true);
-      setPreparing(false);
-      return true;
-    } catch (e) {
-      setPreparing(false);
-      announceReadChanged(); // some lines may have been voiced before it stopped
-      const err = e as Error & { code?: string; needed?: number; balance?: number };
-      if (err?.code === "insufficient_credits") {
-        setCreditWall({ needed: err.needed ?? 0, balance: err.balance ?? 0 });
-        return false;
+      session.start();
+    },
+    [scriptId, voiceConfig, rows]
+  );
+
+  /**
+   * Play from `pos`, voicing the read as it goes. The first press prices the
+   * whole read and asks before spending; then the voicing runs beside the
+   * playback, and pressing Play again (or applying the same voices) joins it.
+   * `supersede`: newly chosen voices replace a price check still waiting on an
+   * answer. Without it a press while one is on its way does nothing more.
+   */
+  const startVoicingAndPlay = useCallback(
+    async (pos: number, supersede = false) => {
+      const cfg = overrideRef.current;
+      const key = voicesKey(cfg);
+      const current = sessionRef.current;
+      if (current && current.key === key && !current.isCancelled) {
+        // Voicing (or voiced) for these voices already: play. If it stopped for
+        // credits or a sign-in, this press is the go-ahead to try again.
+        const phase = current.state.phase;
+        if (phase === "credits" || phase === "signin" || phase === "paused") current.resume();
+        startPlayback(pos);
+        return;
       }
-      setError(e instanceof Error ? e.message : "Couldn't prepare the audio.");
-      return false;
-    }
-  }, [scriptId]);
+      if (startingRef.current && !supersede) return;
+      const gen = ++startGenRef.current;
+      spendAnswerRef.current?.(false); // a question still open is answered "no"
+      startingRef.current = true;
+      setChecking(true);
+      try {
+        const priced = await priceRead(cfg);
+        if (gen !== startGenRef.current) return;
+        setChecking(false);
+        if (priced.needed > 0 && !(await askToSpend(priced.needed, priced.balance))) return;
+        if (gen !== startGenRef.current) return;
+        beginVoicing(key, cfg, priced.manifestPath);
+        startPlayback(pos);
+      } finally {
+        if (gen === startGenRef.current) {
+          startingRef.current = false;
+          setChecking(false);
+        }
+      }
+    },
+    [beginVoicing, startPlayback, priceRead, askToSpend]
+  );
+
+  // Back on the page, or back online: keep the screen awake again if the read
+  // is playing, and carry on voicing if it paused on a dropped connection.
+  useEffect(() => {
+    const back = () => {
+      if (document.visibilityState !== "visible") return;
+      if (playingRef.current) void holdWake();
+      sessionRef.current?.wake();
+    };
+    const online = () => sessionRef.current?.wake();
+    document.addEventListener("visibilitychange", back);
+    window.addEventListener("pageshow", back);
+    window.addEventListener("online", online);
+    return () => {
+      document.removeEventListener("visibilitychange", back);
+      window.removeEventListener("pageshow", back);
+      window.removeEventListener("online", online);
+    };
+  }, [holdWake]);
+
+  // Leaving the page: the voicing stops at the end of its run, the screen may sleep.
+  useEffect(
+    () => () => {
+      sessionRef.current?.cancel();
+      sessionRef.current = null;
+      spendAnswerRef.current?.(false);
+      dropWake();
+    },
+    [dropWake]
+  );
 
   const applyVoices = useCallback(
     async (cfg: VoiceConfig, cast: Record<string, string> = {}) => {
       setShowPicker(false);
+      primeAudio(); // Apply is a tap: the read it starts may play a minute later
       // Actor-clip map = only the roles explicitly cast to an actor in the picker.
       const castMap = new Map(Object.entries(cast));
       castMapRef.current = castMap;
@@ -707,14 +985,11 @@ export function TableReadPlayer({
       setActive(0);
       setReveal(0);
       setNeedsTap(false);
-      // Price the re-cast before spending anything.
-      if (!(await confirmIfCostly())) return;
-      await ensureReady(); // regenerates with the new voices (keyed on override)
-      playingRef.current = true;
-      setPlaying(true);
-      playRow(0);
+      // Price the re-cast before spending anything. The same voices applied
+      // again join the voicing already running instead of starting another.
+      await startVoicingAndPlay(0, true);
     },
-    [ensureReady, playRow, stop, isOwner, scriptId, preloadClips, canChangeVoices]
+    [startVoicingAndPlay, stop, isOwner, scriptId, preloadClips, canChangeVoices, primeAudio]
   );
 
   // The picker's Save: persist role/line voice settings NOW without regenerating.
@@ -737,73 +1012,33 @@ export function TableReadPlayer({
     [isOwner, scriptId]
   );
 
-  /** Price the pending generation first. Returns true when it's free (or the
-   *  writer already agreed to spend); false when we're waiting on a decision. */
-  const confirmIfCostly = useCallback(async (): Promise<boolean> => {
-    // Nothing to price on the demo or a script that's fully cached.
-    if (preparedKeyRef.current === (overrideRef.current ? JSON.stringify(overrideRef.current) : "default")) {
-      return true;
-    }
-    try {
-      const { data } = await getBrowserClient().functions.invoke("generate-voice-cues", {
-        body: {
-          script_id: scriptId,
-          dry_run: true,
-          ...(overrideRef.current ? { voice_config: overrideRef.current } : {}),
-        },
-      });
-      // The whole read, not only its first run of 80 lines (credits_needed):
-      // a writer was told "5 credits" for a read that took 29.
-      const priced = data as { credits_needed?: number; credits_to_finish?: number } | null;
-      const needed = Number(priced?.credits_to_finish ?? priced?.credits_needed ?? 0);
-      const balance = Number((data as { balance?: number } | null)?.balance ?? 0);
-      if (needed <= 0) return true;
-      return await new Promise<boolean>((resolve) => {
-        setConfirmSpend({
-          needed,
-          balance,
-          go: () => {
-            setConfirmSpend(null);
-            resolve(true);
-          },
-        });
-      });
-    } catch {
-      return true; // pricing is best-effort; never block playback on it
-    }
-  }, [scriptId]);
-
-  const handlePlay = useCallback(async () => {
-    if (playing) {
+  // Pause while playing (or while waiting for the next lines); otherwise play,
+  // voicing the read as it goes. The voicing carries on through a pause.
+  const handlePlay = useCallback(() => {
+    if (playingRef.current) {
       stop();
       return;
     }
-    if (!(await confirmIfCostly())) return;
-    await ensureReady();
-    playingRef.current = true;
-    setPlaying(true);
-    playRow(activeRef.current);
-  }, [playing, ensureReady, playRow, stop, confirmIfCostly]);
+    primeAudio();
+    void startVoicingAndPlay(activeRef.current);
+  }, [stop, primeAudio, startVoicingAndPlay]);
 
   const handleTap = useCallback(() => {
     setNeedsTap(false);
-    playingRef.current = true;
-    setPlaying(true);
-    playRow(activeRef.current);
-  }, [playRow]);
+    startPlayback(activeRef.current);
+  }, [startPlayback]);
 
-  // Click a line in the script to jump there (forward or back).
+  // Click a line in the script to jump there (forward or back). A line not voiced
+  // yet waits for its turn, and says so.
   const jumpTo = useCallback(
     (i: number) => {
       activeRef.current = i;
       setActive(i);
       setReveal(0);
-      if (!ready) return; // not generated yet — just move the cursor; Play starts here
-      playingRef.current = true;
-      setPlaying(true);
-      playRow(i);
+      if (!ready) return; // nothing voiced or voicing yet: just move the cursor; Play starts here
+      startPlayback(i);
     },
-    [ready, playRow]
+    [ready, startPlayback]
   );
 
   const handleRestart = useCallback(() => {
@@ -835,8 +1070,20 @@ export function TableReadPlayer({
 
   // Stage = the current line typing out (AI/narrator) or, for a cast role, video.
   const activeRow = rows[active];
-  const stageText = playing && activeRow ? activeRow.text.slice(0, reveal) : activeRow?.text ?? "";
-  const stageCursor = !!(playing && activeRow && reveal < activeRow.text.length);
+  // Waiting here for this line to be voiced: it shows whole, quietly, with a note.
+  const waitingHere = playing && waitingAt === active;
+  const stageText =
+    playing && activeRow && !waitingHere ? activeRow.text.slice(0, reveal) : activeRow?.text ?? "";
+  const stageCursor = !!(playing && !waitingHere && activeRow && reveal < activeRow.text.length);
+  const waitNote =
+    voicing?.phase === "paused"
+      ? "Voicing paused"
+      : voicing?.waitingForOther
+        ? "Waiting for another voicing of this read to finish…"
+        : aheadOfWait >= 80
+          ? `Voicing the ${aheadOfWait} lines before this one first…`
+          : "Voicing the next lines…";
+  const voicedPct = Math.round((voicing?.progress ?? 0) * 100);
 
   return (
     <div className="overflow-hidden rounded-xl border border-tan bg-ivory">
@@ -875,10 +1122,24 @@ export function TableReadPlayer({
                 <div className="mb-2 font-mono text-xs font-bold uppercase tracking-wider text-muted">
                   {activeRow.kind === "narrator" ? "Narrator" : activeRow.character}
                 </div>
-                <p className="max-w-xl font-mono text-lg leading-relaxed text-ink sm:text-xl">
+                <p
+                  className={`max-w-xl font-mono text-lg leading-relaxed text-ink sm:text-xl ${
+                    waitingHere ? "opacity-50" : ""
+                  }`}
+                >
                   {stageText}
                   {stageCursor && <span className="animate-pulse">▌</span>}
                 </p>
+                {waitingHere && (
+                  <div
+                    role="status"
+                    data-voicing-wait
+                    className="mt-4 inline-flex items-center gap-2 font-mono text-xs text-muted"
+                  >
+                    <span aria-hidden="true" className="h-2 w-2 animate-pulse rounded-full bg-brick" />
+                    {waitNote}
+                  </div>
+                )}
               </>
             ) : (
               <p className="font-mono text-sm text-muted">Press play to begin the read.</p>
@@ -888,7 +1149,7 @@ export function TableReadPlayer({
         {/* Phones, before the read starts: the stage is one big Play. At rest it showed
             the first line in large type, which on a phone reads as a page of text,
             not as something to press. */}
-        {!ready && !preparing && !playing && (
+        {!ready && !checking && !confirmSpend && !playing && (
           <button
             type="button"
             data-start-play
@@ -915,14 +1176,11 @@ export function TableReadPlayer({
       <div className="flex items-center gap-3 border-b border-tan px-4 py-3 max-sm:flex-wrap max-sm:gap-x-2 max-sm:gap-y-2">
         <button
           onClick={handlePlay}
-          disabled={preparing}
+          disabled={checking || !!confirmSpend}
+          data-play
           className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-brick px-4 py-2 text-sm font-medium text-white disabled:opacity-60 max-sm:py-2.5"
         >
-          {preparing
-            ? `Generating ${Math.round(progress * 100)}%`
-            : playing
-              ? "❚❚ Pause"
-              : "▶ Play"}
+          {checking ? "Checking…" : playing ? "❚❚ Pause" : "▶ Play"}
         </button>
         <button
           onClick={handleRestart}
@@ -995,12 +1253,46 @@ export function TableReadPlayer({
         </div>
       )}
 
-      {preparing && (
-        <div className="h-1 w-full bg-tan/40">
-          <div
-            className="h-full bg-brick transition-all"
-            style={{ width: `${Math.round(progress * 100)}%` }}
-          />
+      {/* The voicing, while it runs beside the read: how far it has got. */}
+      {listenable && voicing?.phase === "running" && (
+        <div className="border-b border-tan/40 px-4 py-2" role="status" data-voicing="running">
+          <div className="flex items-center justify-between gap-3 text-xs text-taupe">
+            <span>
+              {voicing.waitingForOther
+                ? "Waiting for another voicing of this read to finish…"
+                : playing && waitingAt === null
+                  ? "Voicing the rest of the read while you listen"
+                  : "Voicing the read"}
+            </span>
+            <span className="font-mono">{voicedPct}%</span>
+          </div>
+          <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-tan/40">
+            <div className="h-full bg-brick transition-all" style={{ width: `${voicedPct}%` }} />
+          </div>
+        </div>
+      )}
+      {listenable && (voicing?.phase === "paused" || voicing?.phase === "signin") && (
+        <div
+          role="status"
+          data-voicing={voicing.phase}
+          className="flex flex-wrap items-center gap-2 border-b border-tan/40 bg-brick/5 px-4 py-2 text-sm text-brick"
+        >
+          <span>{voicing.reason}</span>
+          {voicing.phase === "paused" ? (
+            <button
+              onClick={() => sessionRef.current?.resume()}
+              className="rounded-md border border-brick px-2 py-0.5 text-xs font-medium hover:bg-brick/10"
+            >
+              Resume
+            </button>
+          ) : (
+            <button
+              onClick={() => window.location.reload()}
+              className="rounded-md border border-brick px-2 py-0.5 text-xs font-medium hover:bg-brick/10"
+            >
+              Reload
+            </button>
+          )}
         </div>
       )}
       {error && <div className="px-4 py-2 text-sm text-brick">{error}</div>}
@@ -1022,7 +1314,7 @@ export function TableReadPlayer({
               Generate
             </button>
             <button
-              onClick={() => setConfirmSpend(null)}
+              onClick={confirmSpend.cancel}
               className="rounded-lg border border-tan px-5 py-2 text-sm font-medium text-taupe hover:bg-ivory"
             >
               Cancel
@@ -1056,9 +1348,9 @@ export function TableReadPlayer({
           <span>{unvoicedMessage(genWarn.missing, genWarn.reason)}</span>
           <button
             onClick={() => {
-              preparedKeyRef.current = null;
+              // The lines it couldn't voice are tried again; what is voiced stays.
               setGenWarn(null);
-              ensureReady();
+              sessionRef.current?.resume();
             }}
             className="rounded-md border border-brick px-2 py-0.5 text-xs font-medium hover:bg-brick/10"
           >

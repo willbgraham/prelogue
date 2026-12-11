@@ -177,6 +177,21 @@ export async function readVoiceNeed(
   }
 }
 
+/** What one run of `generate-voice-cues` reported, handed to `onRound` as each run ends. */
+export interface VoiceRound {
+  /** Where the read's manifest is. The server rewrites it at the end of every run. */
+  manifestPath: string | null;
+  /** Lines this run voiced. */
+  generated: number;
+  /** Lines this run tried and could not voice (the next run tries them first). */
+  failed: number;
+  /** Lines no run has tried yet. */
+  remaining: number;
+  total: number;
+  locked: boolean;
+  done: boolean;
+}
+
 export interface VoiceReadOptions {
   onProgress?: (pct: number) => void;
   shouldCancel?: () => boolean;
@@ -185,6 +200,39 @@ export interface VoiceReadOptions {
   maxRounds?: number;
   /** How long to wait before asking again while another tab is voicing this script. */
   waitMs?: number;
+  /**
+   * After every run, before the next is asked for: what it voiced. The manifest
+   * at `manifestPath` already holds this run's lines, so a player can start on
+   * them while the rest is voiced.
+   */
+  onRound?: (round: VoiceRound) => void;
+  /** Each time another run of this read holds it and this loop waits its turn. */
+  onWait?: () => void;
+}
+
+/**
+ * What `voiceRead` throws when a run fails for a reason other than credits:
+ * the HTTP status when the server answered, `network` when it couldn't be
+ * reached. A player can then say which it was, and refresh a sign-in on a 401.
+ */
+export type VoiceCallError = Error & { status?: number; network?: boolean };
+
+function callFailed(error: unknown, said: Record<string, unknown> | null): VoiceCallError {
+  const message =
+    typeof said?.error === "string"
+      ? said.error
+      : typeof said?.message === "string"
+        ? said.message
+        : (error as { message?: string } | null)?.message ?? String(error);
+  const e = new Error(message) as VoiceCallError;
+  const status = (error as { context?: { status?: unknown } } | null)?.context?.status;
+  if (typeof status === "number") e.status = status;
+  const name = (error as { name?: string } | null)?.name;
+  // No answer (FunctionsFetchError), or one that broke off or came garbled
+  // part-way (supabase-js hands back the TypeError or SyntaxError from reading
+  // it): the connection, not the request. Worth trying again by itself.
+  if (name === "FunctionsFetchError" || name === "TypeError" || name === "SyntaxError") e.network = true;
+  return e;
 }
 
 export interface VoiceReadOutcome extends VoiceRunResult {
@@ -203,7 +251,7 @@ export async function voiceRead(
   scriptId: string,
   opts: VoiceReadOptions = {}
 ): Promise<VoiceReadOutcome> {
-  const { onProgress, shouldCancel, voiceConfig } = opts;
+  const { onProgress, shouldCancel, voiceConfig, onRound, onWait } = opts;
   const maxRounds = opts.maxRounds ?? MAX_ROUNDS;
   const waitMs = opts.waitMs ?? WAIT_FOR_OTHER_MS;
   let manifestPath: string | null = null;
@@ -224,6 +272,7 @@ export async function voiceRead(
     // our miss list has shrunk instead of duplicating (and double-billing).
     if ((data as { error?: string } | null)?.error === "generation_in_progress") {
       if (++waits > 150) throw new Error("This read is being voiced somewhere else. Try again in a minute.");
+      onWait?.();
       await new Promise((r) => setTimeout(r, waitMs));
       continue;
     }
@@ -232,7 +281,7 @@ export async function voiceRead(
       // reports as a bare "non-2xx" error with the answer tucked away.
       const said = await refusalBody(error);
       if (said?.error === "insufficient_credits") throw outOfCredits(said);
-      throw new Error(typeof said?.error === "string" ? said.error : (error as any)?.message ?? String(error));
+      throw callFailed(error, said);
     }
     if ((data as any)?.error === "insufficient_credits") throw outOfCredits(data as Record<string, unknown>);
     if ((data as any)?.error) throw new Error((data as any).error);
@@ -269,6 +318,15 @@ export async function voiceRead(
       standIns: Number(said?.stand_ins ?? 0),
       standInRoles: Array.isArray(said?.stand_in_roles) ? said.stand_in_roles.map(String) : [],
     };
+    onRound?.({
+      manifestPath,
+      generated,
+      failed,
+      remaining,
+      total: finalStats.total,
+      locked: finalStats.locked,
+      done: !!(data as { done?: boolean } | null)?.done,
+    });
     if ((data as any)?.done) break;
     // No progress this round — every attempt failed (the voice provider is
     // erroring or out of credits). Stop retrying the same lines and let the
@@ -309,24 +367,60 @@ export async function prepareVoiceCues(
   onResult?.(finalStats);
 
   if (shouldCancel?.()) return new Map();
+  if (!manifestPath) return new Map();
 
-  const map = new Map<number, VoiceCueEntry>();
-  if (!manifestPath) return map;
+  const map = (await loadManifest(client, manifestPath)) ?? new Map<number, VoiceCueEntry>();
+  onProgress?.(1);
+  return map;
+}
 
-  const { data: signed } = await client.storage.from("scripts").createSignedUrl(manifestPath, 3600);
-  if (!signed?.signedUrl) return map;
+/**
+ * Read a manifest and sign its clips: element_index → cue. Null when there is
+ * no manifest there yet (nothing of the read has been voiced under these
+ * voices) or it could not be read. Clips already signed in `known` keep their
+ * addresses, so reading the manifest again after each run signs only what the
+ * run added.
+ */
+export async function loadManifest(
+  client: SupabaseClientLike,
+  manifestPath: string,
+  known?: Map<number, VoiceCueEntry>
+): Promise<Map<number, VoiceCueEntry> | null> {
+  // Signed through the batch call (the same storage rule as one at a time): a
+  // read not voiced yet has no manifest, and the batch says so inside its answer
+  // where a single signing fails with a 400. The player asks before the first
+  // run lands, and again while another voicing of the read holds it.
+  const { data: signed } = await client.storage.from("scripts").createSignedUrls([manifestPath], 3600);
+  const manifestUrl: unknown = Array.isArray(signed) ? signed[0]?.signedUrl : null;
+  if (typeof manifestUrl !== "string" || !manifestUrl) return null;
 
-  const res = await fetch(signed.signedUrl);
-  const cues: Omit<VoiceCueEntry, "signedUrl">[] = await res.json();
+  let cues: Omit<VoiceCueEntry, "signedUrl">[];
+  try {
+    // The manifest is rewritten after every run; never answer from a cache.
+    const res = await fetch(manifestUrl, { cache: "no-store" });
+    if (!res.ok) return null;
+    cues = await res.json();
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(cues)) return null;
+
+  const signedBefore = new Map<string, string>();
+  for (const c of known?.values() ?? []) if (c.signedUrl) signedBefore.set(c.audio_path, c.signedUrl);
 
   // Batched + reused: signing all of a feature's clips in one call exceeds
   // Supabase's 1000-path limit, which used to blank every URL and leave the
   // read silent. See signedUrlCache for the egress side of this.
-  const uniquePaths = [...new Set(cues.map((c) => c.audio_path))];
-  const urlByPath = await signPathsCached(client, "scripts", uniquePaths);
+  const toSign = [...new Set(cues.map((c) => c.audio_path))].filter(
+    (p) => p && !signedBefore.has(p)
+  );
+  const urlByPath = toSign.length ? await signPathsCached(client, "scripts", toSign) : new Map();
+  const map = new Map<number, VoiceCueEntry>();
   for (const c of cues) {
-    map.set(c.element_index, { ...c, signedUrl: urlByPath.get(c.audio_path) ?? "" });
+    map.set(c.element_index, {
+      ...c,
+      signedUrl: signedBefore.get(c.audio_path) ?? urlByPath.get(c.audio_path) ?? "",
+    });
   }
-  onProgress?.(1);
   return map;
 }
