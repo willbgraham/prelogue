@@ -83,6 +83,8 @@ export interface VoicingSessionOptions {
   retryDelaysMs?: number[];
   /** How long to wait between asks while another run holds the read. */
   waitMs?: number;
+  /** The longest it waits for the last run's lines before saying the voicing stopped (default 8 s). */
+  stopReadMs?: number;
   maxRounds?: number;
 }
 
@@ -305,6 +307,8 @@ export class VoicingSession {
   private async onTrouble(e: unknown): Promise<"again" | null> {
     const err = e as VoiceCallError & { code?: string; needed?: number; balance?: number };
     if (err?.code === "insufficient_credits") {
+      await this.inHandBeforeStop();
+      if (this.cancelled) return null;
       this.set({
         phase: "credits",
         needed: err.needed ?? 0,
@@ -327,6 +331,8 @@ export class VoicingSession {
           /* falls through to the message */
         }
       }
+      await this.inHandBeforeStop();
+      if (this.cancelled) return null;
       this.set({ phase: "signin", reason: SIGNIN_EXPIRED, waitingForOther: false });
       return null;
     }
@@ -349,6 +355,29 @@ export class VoicingSession {
         : `Voicing paused: ${err.message.replace(/[.\s]+$/, "")}. Nothing is lost.`;
     this.set({ phase: "paused", reason, waitingForOther: false });
     return null;
+  }
+
+  /**
+   * Before saying the voicing stopped and can't go on by itself (out of credits,
+   * signed out): the lines the runs so far voiced are in hand, as before "done".
+   * The next run's refusal can come back before the last run's lines are read,
+   * and a player waiting at the edge would then stop on a line that is voiced.
+   * Waits no longer than `stopReadMs`: a stalled reading must not hide the stop.
+   */
+  private async inHandBeforeStop(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.refresh(),
+        new Promise<void>((done) => {
+          timer = setTimeout(done, this.o.stopReadMs ?? 8000);
+        }),
+      ]);
+    } catch {
+      /* the stop is said all the same */
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
