@@ -11,6 +11,8 @@
 //   dead download links   → the emailed NoSuchKey after a re-export
 //   unreadable upload     → the scan a subscriber unlocked and tried to export,
 //                           and the print-to-PDF scripts the parser died on
+//   voice credits low     → Dec 15: ElevenLabs ran out and every read failed
+//                           for hours before a writer wrote in
 //
 // Read-only by design: never generates audio, never spends credits, never
 // touches customer rows. Alerts ride the existing contact-form plumbing
@@ -21,6 +23,8 @@
 //
 // Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY. Optional: CANARY_TEST_ALERT=1
 // injects a fake failure to prove the alert path end to end.
+// CANARY_ONLY=voice-credits runs just that check and prints it, alerting no one
+// (for a look from a terminal, e.g. after topping up ElevenLabs).
 
 const URL_BASE = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
@@ -363,6 +367,33 @@ async function checkEmailProvider() {
   }
 }
 
+// ── 10b. Does the voice provider still have credits? ──
+// Dec 15, 2026: the ElevenLabs account ran out at 5:46 PM ET and every writer's
+// voicing failed for hours; this canary never voices anything, so it never saw
+// it. voice-quota asks ElevenLabs for the account's own figures (free, voices
+// nothing) and judges them: low, out, or a subscription that isn't active.
+async function checkVoiceCredits() {
+  try {
+    const res = await timed(
+      fetch(`${URL_BASE}/functions/v1/voice-quota`, {
+        method: "POST",
+        headers: { ...svc, "Content-Type": "application/json" },
+        body: "{}",
+      }),
+      20000,
+      "voice-quota"
+    );
+    const out = await res.json().catch(() => ({}));
+    if (!out.ok) {
+      return fail("voice credits", `couldn't read the ElevenLabs account — ${out.reason || out.error || `HTTP ${res.status}`}`);
+    }
+    if (out.level !== "ok") return fail("voice credits", out.summary);
+    ok("voice credits", out.summary);
+  } catch (e) {
+    fail("voice credits", e.message);
+  }
+}
+
 // ── 11. Contact-form messages that never reached hello@ ──
 // A stored message with no notified_at means a customer wrote in and nobody
 // was told. Bounded to a week so old history can't alarm forever.
@@ -416,11 +447,23 @@ async function alert() {
   console.error(`alert email: ${JSON.stringify(send)}`);
 }
 
+// Checks that can be run on their own (CANARY_ONLY=<name>): printed, never alerted.
+const ALONE = { "voice-credits": checkVoiceCredits };
+
 (async () => {
+  if (process.env.CANARY_ONLY) {
+    const check = ALONE[process.env.CANARY_ONLY];
+    if (!check) {
+      console.error(`CANARY_ONLY: no check called "${process.env.CANARY_ONLY}" (try: ${Object.keys(ALONE).join(", ")})`);
+      process.exit(2);
+    }
+    await check();
+    process.exit(failures.length ? 1 : 0);
+  }
   await Promise.all([checkSite(), checkBackend(), checkWebhook()]);
   await checkDemoRead();
   await Promise.all([checkVoices(), checkDownloadLinks(), checkLedger(), checkRenders(), checkUploads()]);
-  const [sink] = await Promise.all([checkEmailProvider(), checkContactBacklog()]);
+  const [sink] = await Promise.all([checkEmailProvider(), checkContactBacklog(), checkVoiceCredits()]);
   await checkSignupEmail(sink);
 
   if (process.env.CANARY_TEST_ALERT === "1") fail("test", "synthetic failure (CANARY_TEST_ALERT=1) — the alert path works");
