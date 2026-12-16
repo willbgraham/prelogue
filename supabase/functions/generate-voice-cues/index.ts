@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isServiceRole } from "../_shared/serviceRole.ts";
 import { creditsToVoice } from "../_shared/credits.ts";
 import { recordedLabels } from "../_shared/chosenVoices.ts";
+import { inBackground, raiseAlert } from "../_shared/opsAlert.ts";
 import {
   EMOTION_MODEL,
   EMOTION_MODEL_BEFORE,
@@ -1158,6 +1159,39 @@ Deno.serve(async (req) => {
     const failedReason = (["quota", "declined", "storage", "busy"] as FailKind[]).find((k) =>
       kinds.has(k)
     );
+    // The studio's own ElevenLabs account refused lines for want of credits.
+    // The writer is told "out of voice capacity" and can do nothing about it, so
+    // tell the team now, at most once every two hours (Dec 15, 2026: the account
+    // ran out at 5:46 PM ET and nobody knew until a writer wrote in).
+    if (failedReason === "quota") {
+      const refused = failures.filter((f) => failKind(f.status, f.reason) === "quota");
+      // A 401 is also how ElevenLabs refuses a revoked or wrong key: say "out of
+      // credits" only when its own words say so.
+      const outOfCredits = /quota|credit/i.test(refused[0]?.reason ?? "");
+      const at = new Date().toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: "America/New_York",
+      });
+      inBackground(
+        raiseAlert(supabase, {
+          name: "Voice credits",
+          quietMinutes: 120,
+          message: [
+            outOfCredits
+              ? "ElevenLabs is refusing to voice lines: the studio's account is out of credits."
+              : "ElevenLabs is refusing to voice lines: it is refusing the studio's account (its words are below).",
+            "",
+            `At ${at} ET it refused ${refused.length} line${refused.length === 1 ? "" : "s"} of a read (script ${script_id}).` +
+              (refused[0]?.reason ? ` ElevenLabs said: "${refused[0].reason}"` : ""),
+            "",
+            `Every read fails this way until the account is ${outOfCredits ? "topped up" : "put right"}. Writers aren't charged for refused lines, and theirs will voice on their next try once it is.`,
+            "",
+            "(At most one of these every two hours while it keeps happening.)",
+          ].join("\n"),
+        })
+      );
+    }
     return new Response(
       JSON.stringify({
         success: true,
