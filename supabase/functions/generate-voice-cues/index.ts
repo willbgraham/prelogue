@@ -804,12 +804,22 @@ Deno.serve(async (req) => {
     // key → the voice that actually spoke the clip. It is the chosen voice,
     // except where a house voice stood in for one that declined the line.
     const spokenBy = new Map<string, string>();
-    const CHUNK = 200;
+    // 80 names a request, not 200. The API repeats a GET's whole query back in
+    // a response header, and a reply whose headers pass about 16 KB can't be
+    // read at all. 200 clip names carrying emotion or settings tags made a
+    // 16,331-character query (Dec 15, 2026): every lookup of that block failed,
+    // so each run counted the block's clips as missing, voiced the same 80 lines
+    // again and charged the writer for them every time. 80 names stay under 7 KB.
+    const CHUNK = 80;
     for (let i = 0; i < wantedKeys.length; i += CHUNK) {
-      const { data: rows } = await supabase
+      const { data: rows, error: lookupErr } = await supabase
         .from("voice_audio_cache")
         .select("key, voice_id")
         .in("key", wantedKeys.slice(i, i + CHUNK));
+      // A lookup that fails stops the run (the handler below frees the lock and
+      // answers 500, and nothing is voiced or charged). Going on would count
+      // every clip it asked about as missing, and voice and charge them again.
+      if (lookupErr) throw new Error(`voice cache lookup failed: ${lookupErr.message}`);
       for (const r of rows ?? []) {
         const row = r as { key: string; voice_id: string | null };
         existing.add(row.key);
