@@ -49,8 +49,10 @@ export default async function Home() {
           <h1 className="mt-3 max-w-xl font-slab text-4xl leading-tight sm:text-5xl">
             Hear your screenplay performed.
           </h1>
-          <p className="mt-4 max-w-xl text-lg text-taupe">
-            Upload a script - <span className="text-ink">private, visible only to you</span>
+          {/* text-pretty: the longer sentence would end on one word alone ("read.") on a wide screen */}
+          <p className="mt-4 max-w-xl text-pretty text-lg text-taupe">
+            Upload a PDF or a Final Draft file -{" "}
+            <span className="text-ink">private, visible only to you</span>
             {" - "}and it reads itself aloud: cast from {VOICE_COUNT}{" "}AI voices, direct any
             single line&rsquo;s emotion, add scene music, and export the finished read.
           </p>
@@ -69,8 +71,12 @@ export default async function Home() {
             </Link>
           </div>
           <SendToDesk signedIn={!!user} collapsed className="mt-2 max-w-md" />
+          {/* Four facts. Each stays whole, so where the line wraps it wraps between two of them. */}
           <p className="mt-4 font-mono text-[11px] uppercase tracking-wider text-muted">
-            {`Private by default · you keep all rights · plans from ${PLANS_FROM}/mo or ${UNLOCK_PRICE} once`}
+            <span className="whitespace-nowrap">PDF or Final Draft (.fdx) ·</span>{" "}
+            <span className="whitespace-nowrap">Private by default ·</span>{" "}
+            <span className="whitespace-nowrap">you keep all rights ·</span>{" "}
+            <span className="whitespace-nowrap">{`plans from ${PLANS_FROM}/mo or ${UNLOCK_PRICE} once`}</span>
           </p>
         </div>
 
