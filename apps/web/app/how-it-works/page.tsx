@@ -15,7 +15,7 @@ const DEMO_SCRIPT_SLUG = "booth-nine";
 const WRITER_STEPS = [
   {
     title: "Upload your screenplay",
-    body: "Drop in a PDF. Prelogue parses it into an ordered screenplay — scenes, dialogue, and action.",
+    body: "Drop in a PDF or a Final Draft file (.fdx). Prelogue parses it into an ordered screenplay — scenes, dialogue, and action.",
   },
   {
     title: "Cast the voices",

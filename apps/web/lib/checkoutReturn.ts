@@ -201,7 +201,7 @@ export async function finishSubscribed(
           message:
             typeof said.message === "string"
               ? said.message
-              : "We couldn't read any lines from this PDF yet, so there is nothing to unlock.",
+              : "We couldn't read any lines from this script yet, so there is nothing to unlock.",
         };
       }
       // "no_active_plan" after all, or no answer: look again.

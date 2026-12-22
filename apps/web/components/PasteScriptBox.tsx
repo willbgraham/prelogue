@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * The box a writer pastes their script into when there's no PDF we can read.
+ * The box a writer pastes their script into when there's no file we can read.
  * Says what shape reads best, because the result depends on it: with no page
  * layout to go by, a speaker is a name in capitals with words under it.
  */

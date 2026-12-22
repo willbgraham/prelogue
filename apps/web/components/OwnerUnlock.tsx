@@ -118,7 +118,7 @@ export function OwnerUnlock({
           : said?.error === "unreadable_script"
             ? (typeof said?.message === "string"
                 ? said.message
-                : "We couldn't read any lines from this PDF yet, so there is nothing to unlock.")
+                : "We couldn't read any lines from this script yet, so there is nothing to unlock.")
             : typeof said?.error === "string"
               ? said.error
               : (error?.message ?? "Couldn't unlock.")

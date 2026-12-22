@@ -1,8 +1,9 @@
-// Turn an uploaded screenplay PDF into scenes, characters and lines.
+// Turn an uploaded screenplay into scenes, characters and lines.
 //
 // Body:    { script_id, debug?, discard_if_unreadable? }
-//            The stored file is a PDF, or pasted script text saved as .txt
-//            (the fallback for a writer with no usable PDF).
+//            The stored file is a PDF, a Final Draft document (.fdx), or
+//            pasted script text saved as .txt (the fallback for a writer
+//            with neither).
 //          { script_id, lines: [text, x][], pages, notify_writer? }   service
 //            role / admin only: text already lifted off the pages by other
 //            means (OCR of a scan). Skips extraction; everything after it is
@@ -29,7 +30,8 @@
 //     same minute rather than found in the logs days later.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isServiceRole } from "../_shared/serviceRole.ts";
-import { type Line, linesFromItems, linesFromText, inkChars, parseLines, parseText } from "../_shared/screenplay.ts";
+import { type Line, type ParseResult, linesFromItems, linesFromText, inkChars, parseLines, parseText } from "../_shared/screenplay.ts";
+import { decodeXml, readFdx } from "../_shared/fdx.ts";
 import { signTicket } from "../_shared/extractTicket.ts";
 import { sendEmail } from "../_shared/sendEmail.ts";
 import { brandEmail, esc } from "../_shared/brandEmail.ts";
@@ -200,15 +202,17 @@ type FailCode =
   | "too_long"
   | "empty_script"
   | "empty_text"
+  | "not_fdx"
+  | "empty_fdx"
   | "extract_failed"
   | "save_failed";
 
-// KEEP IN STEP with apps/web/lib/parseErrors.ts, which words these for the site.
+// KEEP IN STEP with FIXABLE in apps/web/lib/parseScript.ts, which words these for the site.
 const FAILS: Record<FailCode, { ours: boolean; message: string }> = {
   scanned_pdf: {
     ours: false,
     message:
-      "This PDF is a scan: pictures of the pages, with no text in it for the voices to read. Export a PDF straight from your writing app and upload that instead.",
+      "This PDF is a scan: pictures of the pages, with no text in it for the voices to read. Export a PDF straight from your writing app, or save the script as a Final Draft file (.fdx), and upload that instead.",
   },
   password_protected: {
     ours: false,
@@ -218,7 +222,7 @@ const FAILS: Record<FailCode, { ours: boolean; message: string }> = {
   not_a_pdf: {
     ours: false,
     message:
-      "That file isn't a PDF we can open. Export your script as a PDF from your writing app and try again.",
+      "That file isn't a PDF we can open. Export your script as a PDF from your writing app, or save it as a Final Draft file (.fdx), and try again.",
   },
   too_long: {
     ours: false,
@@ -227,17 +231,27 @@ const FAILS: Record<FailCode, { ours: boolean; message: string }> = {
   empty_script: {
     ours: false,
     message:
-      "We opened the PDF but couldn't find any script text in it. Check it's the right file, then export it again from your writing app.",
+      "We opened the PDF but couldn't find any script text in it. Check it's the right file, then export it again from your writing app, as a PDF or as a Final Draft file (.fdx).",
   },
   empty_text: {
     ours: false,
     message:
       "We couldn't find a script in that text. Paste the whole script, with each character's name in capitals on its own line and what they say underneath.",
   },
+  not_fdx: {
+    ours: false,
+    message:
+      "That file isn't a Final Draft document we can open. In your writing app, save or export the script as Final Draft (.fdx), or export a PDF, and upload that.",
+  },
+  empty_fdx: {
+    ours: false,
+    message:
+      "We opened the Final Draft file but couldn't find a script in it. Check it's the right file, or export the script as a PDF from your writing app and upload that.",
+  },
   extract_failed: {
     ours: true,
     message:
-      "Something went wrong on our side while reading this PDF. Your file is fine, and we've been alerted. Please try again in a few minutes.",
+      "Something went wrong on our side while reading this file. Your file is fine, and we've been alerted. Please try again in a few minutes.",
   },
   save_failed: {
     ours: true,
@@ -247,7 +261,18 @@ const FAILS: Record<FailCode, { ours: boolean; message: string }> = {
 };
 
 type Extracted =
-  | { ok: true; lines: Line[]; pages: number; ink: number[]; slices: number; via: "slices" | "inline" | "supplied" | "text" }
+  | {
+      ok: true;
+      lines: Line[];
+      pages: number;
+      ink: number[];
+      slices: number;
+      via: "slices" | "inline" | "supplied" | "text" | "fdx";
+      /** A Final Draft document is read whole where it is opened: there are no lines to classify (via "fdx"). */
+      parsed?: ParseResult;
+      /** The kinds of paragraph it holds and how many were left out of the read, for the report. */
+      fdx?: { kinds: Record<string, number>; left: number };
+    }
   | { ok: false; code: FailCode; detail?: string; pages?: number };
 
 // Bounds on text handed to us instead of extracted by us.
@@ -290,6 +315,32 @@ async function readTextFile(path: string, supabase: any): Promise<Extracted> {
   const read = linesFromText(await file.text());
   if (read.pages > MAX_PAGES) return { ok: false, code: "too_long", pages: read.pages };
   return { ok: true, lines: read.lines, pages: read.pages, ink: read.inkByPage, slices: 0, via: "text" };
+}
+
+// A Final Draft document, saved as the writer's app saves it. It says what each
+// paragraph is, so it is read here in one go (see _shared/fdx.ts): no pages to
+// lift text from, nothing to work out from where words sit.
+const FDX_FILE_RE = /\.fdx$/i;
+// A feature saved by Final Draft is a few hundred kilobytes; one with pictures
+// set into it (Final Draft 12 on), a few megabytes.
+// KEEP IN STEP with MAX_FDX_BYTES in apps/web/lib/parseScript.ts, which says so before the upload.
+const MAX_FDX_BYTES = 12 * 1024 * 1024;
+
+// deno-lint-ignore no-explicit-any
+async function readFdxFile(path: string, supabase: any): Promise<Extracted> {
+  // Sized before it is fetched: a file larger than any script is not opened at all.
+  const size = await storedSize(supabase, path);
+  const tooBig = (bytes: number): Extracted => ({ ok: false, code: "not_fdx", detail: `${bytes} bytes, more than a Final Draft script holds` });
+  if (size !== null && size > MAX_FDX_BYTES) return tooBig(size);
+  const { data: file, error } = await supabase.storage.from("scripts").download(path);
+  if (error || !file) return { ok: false, code: "extract_failed", detail: "fdx: download failed" };
+  if (file.size > MAX_FDX_BYTES) return tooBig(file.size);
+  const read = readFdx(decodeXml(new Uint8Array(await file.arrayBuffer())));
+  if (!read.ok) return { ok: false, code: read.why === "empty" ? "empty_fdx" : read.why === "too_long" ? "too_long" : "not_fdx", detail: read.detail };
+  if (read.pages > MAX_PAGES) return { ok: false, code: "too_long", pages: read.pages };
+  // No page of it has more or less on it than another, as far as a file with no pages can say.
+  const ink = Array.from({ length: read.pages }, () => Math.round(read.chars / read.pages));
+  return { ok: true, lines: [], pages: read.pages, ink, slices: 0, via: "fdx", parsed: read.parsed, fdx: { kinds: read.kinds, left: read.left } };
 }
 
 type SliceBody = {
@@ -678,7 +729,8 @@ Deno.serve(async (req) => {
     // A file this large goes straight to the scan reader (see BIG_FILE_BYTES).
     // If that can't be started, carry on and let the page reader try.
     const isTextFile = TEXT_FILE_RE.test(String(script.file_url));
-    if (givenLines === undefined && !allowDebug && !isTextFile) {
+    const isFdxFile = FDX_FILE_RE.test(String(script.file_url));
+    if (givenLines === undefined && !allowDebug && !isTextFile && !isFdxFile) {
       const size = await storedSize(supabase, script.file_url as string);
       if (size !== null && size > BIG_FILE_BYTES) {
         const scan = await startScanReading(supabase, writerId, script_id, undefined);
@@ -702,6 +754,8 @@ Deno.serve(async (req) => {
       ext = supplied;
     } else if (isTextFile) {
       ext = await readTextFile(script.file_url as string, supabase);
+    } else if (isFdxFile) {
+      ext = await readFdxFile(script.file_url as string, supabase);
     } else {
       ext = await extractText(script.file_url as string, req, supabase);
     }
@@ -712,11 +766,13 @@ Deno.serve(async (req) => {
     const { lines, pages, ink } = ext;
     const totalInk = ink.reduce((a, b) => a + b, 0);
     const textPages = ink.filter((n) => n >= PAGE_HAS_TEXT).length;
-    const imagePages = pages - textPages;
-    const scanned = totalInk < SCAN_TOTAL_INK || median(ink) < SCAN_MEDIAN_INK;
+    // A Final Draft document is text or it is nothing: none of its pages is a
+    // picture, and it can't be a scan, however little a writer puts on a page.
+    const imagePages = ext.via === "fdx" ? 0 : pages - textPages;
+    const scanned = ext.via === "fdx" ? false : totalInk < SCAN_TOTAL_INK || median(ink) < SCAN_MEDIAN_INK;
 
     // ---- 2. Lines into scenes -------------------------------------------------
-    const parsed = scanned ? null : ext.via === "text" ? parseText(lines) : parseLines(lines);
+    const parsed = ext.via === "fdx" ? ext.parsed ?? null : scanned ? null : ext.via === "text" ? parseText(lines) : parseLines(lines);
 
     // Debug mode: inspect extraction without writing to the DB (echoes raw
     // script text, so admin/service-role only).
@@ -740,6 +796,9 @@ Deno.serve(async (req) => {
         // Stretches of pages read by columns of their own, for a layout that
         // changes part-way; null for the usual script with one layout.
         columns: parsed?.columns ?? null,
+        // A Final Draft document: its paragraphs by the kind the file gives them,
+        // and how many were left out (transitions, outline, empty ones).
+        fdx: ext.fdx ?? null,
         totalLines: lines.length,
         scenes: parsed?.scenes.length ?? 0,
         totalElements: parsed?.totalElements ?? 0,
@@ -754,6 +813,8 @@ Deno.serve(async (req) => {
       const what = `${textPages} of ${pages} pages have text (${totalInk} characters in all)`;
       // Pasted text with next to nothing in it isn't a scan; say what it is.
       if (ext.via === "text") return await fail("empty_text", `${totalInk} characters of pasted text`, pages);
+      // Nor is a Final Draft document, and it must never be handed to the scan reader.
+      if (ext.via === "fdx") return await fail("empty_fdx", `${totalInk} characters in the Final Draft document`, pages);
       // Text we were handed that still isn't a script: nothing more to try.
       if (ext.via === "supplied") return await fail("scanned_pdf", what, pages);
       const scan = await startScanReading(supabase, writerId, script_id, pages);
@@ -764,7 +825,16 @@ Deno.serve(async (req) => {
       return await fail("scanned_pdf", `${what} · automatic reading not started: ${scan.reason}`, pages);
     }
     if (parsed.totalElements === 0) {
-      return await fail(ext.via === "text" ? "empty_text" : "empty_script", `${totalInk} characters of text but nothing readable as a script`, pages);
+      return await fail(
+        ext.via === "text" ? "empty_text" : ext.via === "fdx" ? "empty_fdx" : "empty_script",
+        `${totalInk} characters of text but nothing readable as a script`,
+        pages
+      );
+    }
+
+    if (ext.via === "fdx" && ext.fdx) {
+      const kinds = Object.values(ext.fdx.kinds).reduce((a, b) => a + b, 0);
+      console.log(`fdx read script=${script_id} pages=${pages} paragraphs=${kinds} left_out=${ext.fdx.left} kinds=${Object.keys(ext.fdx.kinds).length}`);
     }
 
     // ---- 3. Save ----------------------------------------------------------------
@@ -819,7 +889,7 @@ Deno.serve(async (req) => {
     if (ext.via !== "supplied") {
       const open = await readJob(supabase, writerId, script_id);
       if (open && open.state === "reading") {
-        await writeJob(supabase, writerId, script_id, { ...open, state: "done", finished_at: new Date().toISOString(), detail: "replaced by a readable PDF" });
+        await writeJob(supabase, writerId, script_id, { ...open, state: "done", finished_at: new Date().toISOString(), detail: "replaced by a readable file" });
       }
     }
 

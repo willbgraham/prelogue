@@ -1299,8 +1299,11 @@ export function classifyLegacy(lines: Line[]): ParsedScene[] {
 }
 
 export interface ParseResult {
-  /** "paragraphs": a PDF with no screenplay layout, read as its paragraphs (see parseLines). */
-  mode: "geometric" | "legacy" | "text" | "paragraphs";
+  /**
+   * "paragraphs": a PDF with no screenplay layout, read as its paragraphs (see parseLines).
+   * "marked": a file that says itself what each paragraph is (Final Draft; see fdx.ts).
+   */
+  mode: "geometric" | "legacy" | "text" | "paragraphs" | "marked";
   /** Lines taken out as running heads or feet before reading (see dropRunningHeads). */
   runningHeads?: number;
   /**
@@ -1391,6 +1394,15 @@ export function parseLines(all: Line[]): ParseResult {
 export function parseText(lines: Line[]): ParseResult {
   const grid = inferIndents(lines);
   return grid ? assemble("geometric", grid, classifyGeometric(lines, grid)) : assemble("text", null, classifyPlainText(lines));
+}
+
+/**
+ * The same, for a file that says itself what each of its paragraphs is (a
+ * Final Draft document: see fdx.ts, which builds the scenes). Nothing is left
+ * to classify; what remains is what every read gets (see assemble).
+ */
+export function parseMarked(scenes: ParsedScene[]): ParseResult {
+  return assemble("marked", null, scenes);
 }
 
 /** Everything after classification: who says what, runs joined up, the tallies. */

@@ -9,12 +9,13 @@ import { GENRES } from "@/lib/constants";
 import { useRoles } from "@/lib/useRoles";
 import { ScriptDetailsForm, type ScriptDetailsValues } from "@/components/ScriptDetailsForm";
 import {
-  MAX_SCRIPT_BYTES,
-  megabytes,
   parseScript,
   pasteProblem,
+  scriptFileProblem,
+  uploadScriptFile,
   uploadScriptText,
 } from "@/lib/parseScript";
+import { useScriptFileAccept } from "@/lib/useScriptFileAccept";
 import { PasteScriptBox } from "@/components/PasteScriptBox";
 
 const input =
@@ -28,7 +29,8 @@ export default function UploadPage() {
   const [genre, setGenre] = useState<string>(GENRES[6]); // Drama
   const [logline, setLogline] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  // No PDF to hand? The script can be pasted in as text instead.
+  const accept = useScriptFileAccept();
+  // No file we can read to hand? The script can be pasted in as text instead.
   const [pasting, setPasting] = useState(false);
   const [pasted, setPasted] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -52,15 +54,15 @@ export default function UploadPage() {
         return;
       }
     } else if (!file) {
-      setError("Choose a screenplay PDF.");
+      setError("Choose your screenplay: a PDF or a Final Draft file (.fdx).");
       return;
-    } else if (file.size > MAX_SCRIPT_BYTES) {
-      // A text PDF of a feature is a megabyte or two; one this size is nearly
-      // always a scan, which the voices can't read anyway.
-      setError(
-        `That file is ${megabytes(file.size)} and the limit is ${megabytes(MAX_SCRIPT_BYTES)}. PDFs that large are usually scans. Export a PDF from your writing app and upload that instead.`
-      );
-      return;
+    } else {
+      // Not a script file, or too large to be one: said now, before anything is sent.
+      const problem = scriptFileProblem(file);
+      if (problem) {
+        setError(problem);
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -79,12 +81,8 @@ export default function UploadPage() {
         setStatus("Saving your script…");
         path = await uploadScriptText(supabase, user.id, pasted);
       } else {
-        setStatus("Uploading PDF…");
-        path = `${user.id}/${Date.now()}.pdf`;
-        const up = await supabase.storage
-          .from("scripts")
-          .upload(path, file!, { contentType: "application/pdf" });
-        if (up.error) throw up.error;
+        setStatus("Uploading your script…");
+        path = await uploadScriptFile(supabase, user.id, file!);
       }
 
       setStatus("Saving script…");
@@ -238,13 +236,19 @@ export default function UploadPage() {
           </div>
         ) : (
           <label className="flex flex-col gap-1">
-            <span className={label}>Screenplay PDF</span>
+            <span className={label}>Screenplay file</span>
             <input
               type="file"
-              accept="application/pdf"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              accept={accept}
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                setError(null);
+              }}
               className="text-sm text-taupe file:mr-3 file:rounded-lg file:border file:border-tan file:bg-elevated file:px-4 file:py-2 file:text-sm"
             />
+            <span className="text-xs text-muted">
+              A PDF or a Final Draft file (.fdx), saved from your writing app.
+            </span>
           </label>
         )}
         <button
@@ -256,7 +260,7 @@ export default function UploadPage() {
           disabled={busy}
           className="self-start text-sm text-taupe underline decoration-tan underline-offset-4 hover:text-brick disabled:opacity-60"
         >
-          {pasting ? "Upload a PDF instead" : "No PDF? Paste the script text instead"}
+          {pasting ? "Upload a file instead" : "No PDF or Final Draft file? Paste the script text instead"}
         </button>
         <label className="flex items-start gap-2 text-sm text-taupe">
           <input type="checkbox" required className="mt-1 accent-brick" />

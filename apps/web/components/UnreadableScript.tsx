@@ -5,14 +5,15 @@ import { useRouter } from "next/navigation";
 import { getBrowserClient } from "@/lib/supabase/client";
 import {
   HELP_EMAIL,
-  MAX_SCRIPT_BYTES,
-  megabytes,
   parseScript,
   pasteProblem,
   scanStatus,
+  scriptFileProblem,
+  uploadScriptFile,
   uploadScriptText,
   type ScanState,
 } from "@/lib/parseScript";
+import { useScriptFileAccept } from "@/lib/useScriptFileAccept";
 import { PasteScriptBox } from "@/components/PasteScriptBox";
 
 /**
@@ -24,12 +25,14 @@ import { PasteScriptBox } from "@/components/PasteScriptBox";
  * Three situations look the same from the outside and must not read the same:
  *   • a scan that is being read right now (a wait, with an email at the end);
  *   • a scan the reader gave up on (ours to follow up, theirs to replace);
- *   • anything else: read the same file again, swap in a different PDF, or —
- *     when there is no PDF we can read at all — paste the script in as text.
+ *   • anything else: read the same file again, swap in a different one (a
+ *     PDF or a Final Draft document), or — when there is no file we can read
+ *     at all — paste the script in as text.
  */
 export function UnreadableScript({ scriptId }: { scriptId: string }) {
   const router = useRouter();
   const fileRef = useRef<HTMLInputElement>(null);
+  const accept = useScriptFileAccept();
   const [busy, setBusy] = useState<null | "retry" | "replace" | "paste">(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasted, setPasted] = useState("");
@@ -96,25 +99,21 @@ export function UnreadableScript({ scriptId }: { scriptId: string }) {
 
   async function replace(file: File) {
     setMessage(null);
-    if (file.size > MAX_SCRIPT_BYTES) {
-      setMessage(
-        `That file is ${megabytes(file.size)} and the limit is ${megabytes(MAX_SCRIPT_BYTES)}. Export a PDF from your writing app and upload that instead.`
-      );
+    // Not a script file, or too large to be one: said now, before anything is sent.
+    const problem = scriptFileProblem(file);
+    if (problem) {
+      setMessage(problem);
       return;
     }
     setBusy("replace");
-    setStatus("Uploading PDF…");
+    setStatus("Uploading your script…");
     try {
       const supabase = getBrowserClient();
       const {
         data: { user },
       } = await supabase.auth.getUser();
       if (!user) throw new Error("Please sign in first.");
-      const path = `${user.id}/${Date.now()}.pdf`;
-      const up = await supabase.storage
-        .from("scripts")
-        .upload(path, file, { contentType: "application/pdf" });
-      if (up.error) throw up.error;
+      const path = await uploadScriptFile(supabase, user.id, file);
       const { error: updErr } = await supabase
         .from("scripts")
         .update({ file_url: path })
@@ -195,12 +194,12 @@ export function UnreadableScript({ scriptId }: { scriptId: string }) {
 
   return (
     <div className="rounded-xl border border-brick/40 bg-brick/5 p-5">
-      <div className="font-slab text-lg">We couldn&rsquo;t read this PDF</div>
+      <div className="font-slab text-lg">We couldn&rsquo;t read this file</div>
       {gaveUp ? (
         <p className="mt-1 text-sm text-taupe">
           This PDF is a scan, and our text recognition couldn&rsquo;t read it reliably. We&rsquo;ve
           been alerted and will take a look. If you have the script in your writing app, a PDF
-          exported from there will work straight away.
+          or a Final Draft file (.fdx) saved from there will work straight away.
         </p>
       ) : (
         <p className="mt-1 text-sm text-taupe">
@@ -221,7 +220,7 @@ export function UnreadableScript({ scriptId }: { scriptId: string }) {
           disabled={!!busy}
           className="rounded-lg bg-brick px-5 py-2.5 font-medium text-white disabled:opacity-60"
         >
-          {busy === "replace" ? status || "Working…" : "Upload a different PDF"}
+          {busy === "replace" ? status || "Working…" : "Upload a different file"}
         </button>
         <button
           onClick={retry}
@@ -242,7 +241,7 @@ export function UnreadableScript({ scriptId }: { scriptId: string }) {
         <input
           ref={fileRef}
           type="file"
-          accept="application/pdf"
+          accept={accept}
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -275,8 +274,9 @@ export function UnreadableScript({ scriptId }: { scriptId: string }) {
       )}
 
       <p className="mt-4 text-xs leading-relaxed text-muted">
-        A PDF exported straight from your writing app (Final Draft, Fade In, WriterDuet, Highland
-        and so on) almost always works. Your title, details and settings stay as they are. Stuck?
+        A PDF or a Final Draft file (.fdx) saved straight from your writing app (Final Draft, Fade
+        In, WriterDuet, Highland and so on) almost always works. Your title, details and settings
+        stay as they are. Stuck?
         Email{" "}
         <a href={`mailto:${HELP_EMAIL}`} className="text-brick hover:underline">
           {HELP_EMAIL}

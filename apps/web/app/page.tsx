@@ -238,7 +238,8 @@ export default async function Home() {
           Your script deserves to be heard before it&rsquo;s shot.
         </h2>
         <p className="mx-auto mt-3 max-w-md text-taupe">
-          Try the full demo scene free, then upload your PDF - it stays private
+          Try the full demo scene free, then upload your script as a PDF or a Final Draft
+          file - it stays private
           unless you decide otherwise. Unlock the complete read with a plan or{" "}
           {UNLOCK_PRICE}
           {" once, with MP4 and MP3 downloads; replays are free forever."}

@@ -174,7 +174,7 @@ export default function ScriptDetailsPage() {
                 setPageCount(e.target.value);
                 touch();
               }}
-              placeholder="Auto-filled from the PDF"
+              placeholder="Auto-filled from your script"
               className={input}
             />
           </label>
