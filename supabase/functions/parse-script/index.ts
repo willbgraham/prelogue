@@ -737,6 +737,9 @@ Deno.serve(async (req) => {
         runningHeads: parsed?.runningHeads ?? 0,
         // Lines left out from before the script starts (a title page, a cast list).
         frontMatter: parsed?.frontMatter?.rows ?? 0,
+        // Stretches of pages read by columns of their own, for a layout that
+        // changes part-way; null for the usual script with one layout.
+        columns: parsed?.columns ?? null,
         totalLines: lines.length,
         scenes: parsed?.scenes.length ?? 0,
         totalElements: parsed?.totalElements ?? 0,
@@ -882,6 +885,9 @@ Deno.serve(async (req) => {
       elements: parsed.totalElements,
       running_heads: parsed.runningHeads ?? 0,
       front_matter: parsed.frontMatter?.rows ?? 0,
+      // How many stretches of pages were read by columns of their own (a
+      // layout that changes part-way); 0 for the usual script with one layout.
+      column_stretches: parsed.columns?.length ?? 0,
       dialogue: parsed.counts.dialogue,
       characters: topChars.length,
       character_names: topChars.map((c) => c.name),

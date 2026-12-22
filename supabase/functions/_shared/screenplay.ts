@@ -974,10 +974,14 @@ export function inferIndents(lines: Line[]): IndentGrid | null {
   return { actionX, dialogueX: diaCand[0], cueX, tol: 14 };
 }
 
-/** Indent-aware classification (used when the PDF's geometry is clean). */
-export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[] {
-  const { dialogueX, cueX, tol } = grid;
-  const near = (x: number, target: number) => Math.abs(x - target) <= tol;
+/**
+ * Indent-aware classification (used when the PDF's geometry is clean).
+ *
+ * `byPage` is given for a document whose layout changes part-way: the columns
+ * each page is to be read by, in place of the document's (see columnsByPage).
+ */
+export function classifyGeometric(lines: Line[], grid: IndentGrid, byPage?: Map<number, IndentGrid>): ParsedScene[] {
+  const columnsOf = (l: Line): IndentGrid => (byPage && byPage.get(PAGE_OF_LINE.get(l) ?? 0)) || grid;
   const scenes: ParsedScene[] = [];
   let current: ParsedScene = { heading: "", scene_index: 0, elements: [] };
   scenes.push(current);
@@ -988,6 +992,7 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[
   const contentStart = lines.findIndex((l) => {
     const t = l.text.trim();
     if (HEADING_RE.test(t) || /^FADE IN/.test(t)) return true;
+    const { cueX, tol } = columnsOf(l);
     return l.x >= cueX - tol && CUE_RE.test(t) && t.length <= 40 && !CUE_EXCLUDE_RE.test(t);
   });
 
@@ -999,6 +1004,8 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[
     if (!line) continue;
     if (ARTIFACT_RE.test(line)) continue; // page numbers, (CONTINUED), (MORE)
     if (contentStart >= 0 && i < contentStart) continue; // title page
+    const { dialogueX, cueX, tol } = columnsOf(raw);
+    const near = (x: number, target: number) => Math.abs(x - target) <= tol;
     // A page number occasionally glues onto the next line's text when a PDF
     // item carries no transform; strip a leading "NN. " header artifact.
     const deglued = line.replace(/^\d{1,3}\.\s+(?=[A-Z"'(])/, "");
@@ -1042,6 +1049,165 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid): ParsedScene[
   }
   placed(current, lines.length);
   return scenes;
+}
+
+// ---- Columns that change part-way through a document -------------------------
+// One set of columns is worked out for a whole document (inferIndents). A file
+// put together from two sources, or typed with tab stops its writer moved along
+// the way, has more than one: names four tabs in and speech two tabs in for
+// forty pages, then both half an inch further over. Read by the commonest set
+// alone, a page laid out the other way has no names and no speech on it, and
+// comes out as narration, in blocks of up to 2,500 characters. (Dec 2026: a
+// 116-page script whose first 53 pages were set differently from the rest. 355
+// of its 861 speeches were read as narration, in the read its writer had just
+// paid for.)
+//
+// So after the usual reading, the pages it found no speech on are looked at
+// again, a stretch of them at a time. If a stretch has columns of its own (the
+// same test, on its lines alone) and they find speech there, they join the
+// sets a page can be read by. Each page is then read by the set that finds the
+// most speech on it. The document's own set keeps every page it finds speech
+// on unless another finds clearly more there (twice as many lines, and three
+// more), and a page nothing is heard on (action only, a title page) is read
+// like the page before it.
+//
+// One kind of stretch is not believed however much its columns find: a list.
+// A cast list is often set the way dialogue is, each name over a line or two
+// about the character, on a page before the script that nobody speaks on. So
+// are captions over a line each. What tells them from a conversation is that
+// in a list no name comes twice. Such a page is left out or narrated today,
+// and it still is.
+//
+// A document with one layout has no such stretch and is read exactly as it
+// was: for it, nothing here goes further than looking for one. (Of the 65 files
+// on record that were read by layout when this was written, four had a stretch
+// with columns of its own. In three it was a change of layout, with 661, 64
+// and 28 lines of speech to find; in the fourth, 7 lines under names typed a
+// little left of where that script puts them. The bar below sits between.)
+//
+// Not handled: a page that mixes two layouts (it goes to the set that hears
+// more of it), and a document the usual reading hears nobody in at all (there
+// is no page to start from: its one silent stretch is the whole document, and
+// that has the document's own columns).
+const STRETCH_SPEECH = 12; // lines of speech a stretch's own columns must find where no other set found one
+const LIST_NAMES = 5; // this many names with speech under them in a stretch, and none of them twice: a list
+const STRETCH_ROUNDS = 3; // a stretch read by new columns can itself hold pages set a third way
+const COLUMN_SETS = 5; // the most sets a document is read by
+const COLUMN_TRIES = 12; // and the most it is read through to try one (each try is a pass over every line)
+
+/** What a reading hears on each page, from rows as a classifier left them (before runs are joined). */
+interface Heard {
+  /** Lines of speech on the page. */
+  lines: Map<number, number>;
+  /** The name over each speech that starts on the page, in order. */
+  names: Map<number, string[]>;
+}
+function heardByPage(scenes: ParsedScene[]): Heard {
+  const lines = new Map<number, number>();
+  const names = new Map<number, string[]>();
+  for (const scene of scenes) {
+    let cue: string | null = null; // a name, until something is said under it
+    for (const el of scene.elements) {
+      if (el.type === "character") cue = el.text;
+      if (el.type !== "dialogue") continue;
+      const page = PLACE_OF_ROW.get(el)?.page;
+      if (!page) continue;
+      lines.set(page, (lines.get(page) ?? 0) + 1);
+      if (cue !== null) {
+        if (!names.has(page)) names.set(page, []);
+        names.get(page)!.push(cue);
+        cue = null;
+      }
+    }
+  }
+  return { lines, names };
+}
+
+/**
+ * The columns each page is to be read by, for a document that one set does not
+ * serve; null for a document that one set does (see above). `read` is the
+ * document as its own columns, `whole`, classified it.
+ */
+function columnsByPage(lines: Line[], whole: IndentGrid, read: ParsedScene[]): Map<number, IndentGrid> | null {
+  const linesOf = new Map<number, Line[]>();
+  for (const l of lines) {
+    const page = PAGE_OF_LINE.get(l);
+    if (!page) continue;
+    if (!linesOf.has(page)) linesOf.set(page, []);
+    linesOf.get(page)!.push(l);
+  }
+  const pages = [...linesOf.keys()].sort((a, b) => a - b);
+  if (pages.length < 2) return null; // no pages to tell apart: a paste, a scan, a single sheet
+
+  const sets: IndentGrid[] = [whole];
+  const heard: Map<number, number>[] = [heardByPage(read).lines];
+  // What each set tried finds, page by page: several stretches often share one.
+  const tried = new Map<string, Heard>();
+  for (let round = 0; round < STRETCH_ROUNDS; round++) {
+    // Stretches of pages in a row that no set so far finds speech on.
+    const stretches: number[][] = [];
+    let stretch: number[] = [];
+    for (const page of pages) {
+      if (heard.every((h) => !h.get(page))) stretch.push(page);
+      else if (stretch.length) {
+        stretches.push(stretch);
+        stretch = [];
+      }
+    }
+    if (stretch.length) stretches.push(stretch);
+
+    let found = false;
+    for (const s of stretches) {
+      if (sets.length >= COLUMN_SETS) break;
+      const own = inferIndents(s.flatMap((page) => linesOf.get(page)!));
+      if (!own || sets.some((g) => g.dialogueX === own.dialogueX && g.cueX === own.cueX)) continue;
+      const key = `${own.dialogueX}/${own.cueX}`;
+      if (!tried.has(key)) {
+        if (tried.size >= COLUMN_TRIES) continue;
+        tried.set(key, heardByPage(classifyGeometric(lines, own)));
+      }
+      const finds = tried.get(key)!;
+      let there = 0;
+      const names: string[] = [];
+      for (const page of s) {
+        there += finds.lines.get(page) ?? 0;
+        for (const name of finds.names.get(page) ?? []) names.push(name);
+      }
+      if (there < STRETCH_SPEECH) continue;
+      if (names.length >= LIST_NAMES && new Set(names).size === names.length) continue; // a list
+      sets.push(own);
+      heard.push(finds.lines);
+      found = true;
+    }
+    if (!found) break;
+  }
+  if (sets.length === 1) return null;
+
+  const byPage = new Map<number, IndentGrid>();
+  const waiting: number[] = []; // pages before the first one anything is heard on
+  let last: IndentGrid | null = null;
+  for (const page of pages) {
+    // What the document's own set finds here, and what another has to beat.
+    const own = heard[0].get(page) ?? 0;
+    let pick: IndentGrid | null = own ? whole : null;
+    let most = own ? Math.max(own * 2, own + 3) - 1 : 0;
+    for (let k = 1; k < sets.length; k++) {
+      const n = heard[k].get(page) ?? 0;
+      if (n > most) {
+        most = n; // strictly more: between two other sets, the one found first keeps a tie
+        pick = sets[k];
+      }
+    }
+    if (!pick) {
+      if (last) byPage.set(page, last);
+      else waiting.push(page);
+      continue;
+    }
+    last = pick;
+    byPage.set(page, pick);
+    for (const early of waiting.splice(0)) byPage.set(early, pick);
+  }
+  return byPage;
 }
 
 /** Legacy text-only classification (fallback for PDFs without usable geometry). */
@@ -1144,6 +1310,13 @@ export interface ParseResult {
    */
   frontMatter?: { rows: number; cues: number };
   grid: IndentGrid | null;
+  /**
+   * Set when the layout changes part-way and the document was read by more
+   * than one set of columns (see columnsByPage): each stretch of pages and the
+   * columns it was read by. Pages are counted as the reader counts them, the
+   * ones with text only. `grid` is still the document's commonest set.
+   */
+  columns?: { from: number; to: number; dialogueX: number; cueX: number }[];
   scenes: ParsedScene[];
   /** Every speaking character, most lines first. */
   characters: ParsedCharacter[];
@@ -1161,6 +1334,9 @@ export function parseLines(all: Line[]): ParseResult {
   // element type in indentation); fall back to text heuristics otherwise.
   const grid = inferIndents(lines);
   const scenes = grid ? classifyGeometric(lines, grid) : classifyLegacy(lines);
+  // A layout that changes part-way: which columns each page should be read by.
+  // Worked out here, from the rows as classified (assemble joins them up).
+  const byPage = grid ? columnsByPage(lines, grid, scenes) : null;
   let result = assemble(grid ? "geometric" : "legacy", grid, scenes);
 
   // A script that isn't laid out as a screenplay: typed in Word or Google Docs
@@ -1183,6 +1359,23 @@ export function parseLines(all: Line[]): ParseResult {
       if (readsAsScript(scenesByShape)) {
         const byShape = assemble("paragraphs", null, scenesByShape);
         if (byShape.counts.dialogue >= result.counts.dialogue * 3) result = byShape;
+      }
+    }
+  }
+  // Read by layout, and some stretch of pages has columns of its own: each page
+  // by the columns that suit it. Kept only if more is spoken that way. Which
+  // way a document is read (above) was settled on the usual reading, so that is
+  // never changed by this.
+  if (byPage && grid && result.mode === "geometric") {
+    const byStretch = assemble("geometric", grid, classifyGeometric(lines, grid, byPage));
+    if (byStretch.counts.dialogue > result.counts.dialogue) {
+      result = byStretch;
+      result.columns = [];
+      for (const page of [...byPage.keys()].sort((a, b) => a - b)) {
+        const { dialogueX, cueX } = byPage.get(page)!;
+        const last = result.columns[result.columns.length - 1];
+        if (last && last.to === page - 1 && last.dialogueX === dialogueX && last.cueX === cueX) last.to = page;
+        else result.columns.push({ from: page, to: page, dialogueX, cueX });
       }
     }
   }
