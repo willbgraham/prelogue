@@ -57,6 +57,9 @@ export type IndentGrid = { actionX: number; dialogueX: number; cueX: number; tol
 // numberPages. What it is for: the rest of a title page (restOfTitlePage).
 const PAGE_OF_LINE = new WeakMap<Line, number>();
 const PLACE_OF_ROW = new WeakMap<SceneElement, { page: number; inset: number }>();
+// The rows a reading by layout kept from above the line a script was always
+// taken to start at (see openingStart). Kept beside the rows, like the above.
+const OPENING_ROWS = new WeakSet<SceneElement>();
 
 /**
  * Number a document's pages on its lines. A page's first line with ink is the
@@ -974,6 +977,89 @@ export function inferIndents(lines: Line[]): IndentGrid | null {
   return { actionX, dialogueX: diaCand[0], cueX, tol: 14 };
 }
 
+// ---- An opening above the first scene heading --------------------------------
+// A document read by its layout is taken to start at its first scene heading,
+// FADE IN, or name where names stand, and everything above that line is left
+// out: that is how a title page goes (classifyGeometric). But a script can open
+// on narration with no FADE IN over it ("Rain hammers the empty quay." and then
+// "INT. HARBOUR OFFICE - NIGHT"; "Over black, we hear:" and then a voice), and
+// that went with the title page. (Dec 2026: seen when a made-up script's PDF
+// was set beside its Final Draft file, which kept the opening.)
+//
+// What tells the two apart is the page and the margin. A title page is a page
+// of its own, and what is on it is centred or is a block of short lines (a
+// name, a street, a date). A script's opening is on the page its first scene
+// heading or first speech is on, at the margin narration is set at, in
+// paragraphs that end the way sentences do. So on that page, and no other, the
+// read now starts at the first paragraph above that line which is set at the
+// margin and ends like a sentence (or on a colon: "Over black, we hear:").
+// From there every line is read as it would be anywhere else in the script.
+//
+// Left out, as before: everything on the pages before (an opening that runs to
+// more than a page is kept from the first heading's page only); what stands
+// above that paragraph on the page (a title repeated over the script, a name
+// and a date in the corner); every line of a page on which no scene starts and
+// nobody speaks (a title page whose title sat where a name would); and every
+// document whose pages can't be counted (a paste, a scan). What is kept still
+// answers to the signs of front matter: see assemble.
+
+/** How a paragraph of a script ends: as a sentence does, or leading in to what follows it. */
+const ENDS_A_PARAGRAPH_RE = /[.!?…:]["”’')\]]*$/;
+/** A step down the page this much greater than the line pitch is a new paragraph. */
+const NEW_PARAGRAPH = 1.15;
+
+/**
+ * The distance from one line of a paragraph to the next: the smallest spacing
+ * that is common in the document (one line in twenty, as paragraphLines counts
+ * it). 0 when no spacing was recorded or none is common.
+ */
+function linePitch(lines: Line[]): number {
+  const tally = new Map<number, number>();
+  let n = 0;
+  for (const l of lines) {
+    if (typeof l.gap !== "number" || l.gap < 6 || !l.text.trim()) continue;
+    const g = Math.round(l.gap);
+    tally.set(g, (tally.get(g) ?? 0) + 1);
+    n++;
+  }
+  const floor = Math.max(4, n * 0.05);
+  const common = [...tally.entries()].filter(([, count]) => count >= floor).map(([g]) => g);
+  return common.length ? Math.min(...common) : 0;
+}
+
+/**
+ * Where the read of a document starts, given the line it was always taken to
+ * start at (`start`: its first scene heading, FADE IN or name): that line, or
+ * the first line of the script's own opening above it on its page (see above).
+ */
+function openingStart(lines: Line[], start: number, columnsOf: (l: Line) => IndentGrid): number {
+  const page = PAGE_OF_LINE.get(lines[start]);
+  const pitch = page ? linePitch(lines) : 0;
+  if (!pitch) return start; // no pages or no paragraphs to go by: a paste, a scan
+  let top = start;
+  while (top > 0 && PAGE_OF_LINE.get(lines[top - 1]) === page) top--;
+  const atMargin = (l: Line) => {
+    const { actionX, tol } = columnsOf(l);
+    return Math.abs(l.x - actionX) <= tol;
+  };
+  for (let i = top; i < start; i++) {
+    const t = lines[i].text.trim();
+    if (!t || ARTIFACT_RE.test(t) || !atMargin(lines[i])) continue;
+    // The paragraph this line starts: the lines straight under it at the margin.
+    let last = i;
+    for (let j = i + 1; j < start; j++) {
+      const l = lines[j];
+      const u = l.text.trim();
+      if (!u || ARTIFACT_RE.test(u) || !atMargin(l)) break;
+      if (!(typeof l.gap === "number" && l.gap <= pitch * NEW_PARAGRAPH)) break; // space above it: the next paragraph
+      last = j;
+    }
+    if (ENDS_A_PARAGRAPH_RE.test(lines[last].text.trim())) return i;
+    i = last; // a title, a block of short lines: not the script's yet
+  }
+  return start;
+}
+
 /**
  * Indent-aware classification (used when the PDF's geometry is clean).
  *
@@ -989,21 +1075,30 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid, byPage?: Map<
 
   // Title page ends at the first real screenplay content — a slugline, FADE
   // IN, or a character cue at the cue indent (cold opens can precede sluglines).
+  // Narration above that line, on its page, is the script's too: see openingStart.
   const contentStart = lines.findIndex((l) => {
     const t = l.text.trim();
     if (HEADING_RE.test(t) || /^FADE IN/.test(t)) return true;
     const { cueX, tol } = columnsOf(l);
     return l.x >= cueX - tol && CUE_RE.test(t) && t.length <= 40 && !CUE_EXCLUDE_RE.test(t);
   });
+  // The script's own opening above that line, if it has one on that page.
+  const readFrom = contentStart > 0 ? openingStart(lines, contentStart, columnsOf) : contentStart;
+  let opening = 0; // rows made from the lines above contentStart
 
   const placed = rowPlacer(lines);
   for (let i = 0; i < lines.length; i++) {
     placed(current, i);
+    if (i === contentStart) {
+      // From here on, exactly as if the read had started here.
+      opening = current.elements.length;
+      currentChar = null;
+    }
     const raw = lines[i];
     const line = raw.text.trim();
     if (!line) continue;
     if (ARTIFACT_RE.test(line)) continue; // page numbers, (CONTINUED), (MORE)
-    if (contentStart >= 0 && i < contentStart) continue; // title page
+    if (contentStart >= 0 && i < readFrom) continue; // title page
     const { dialogueX, cueX, tol } = columnsOf(raw);
     const near = (x: number, target: number) => Math.abs(x - target) <= tol;
     // A page number occasionally glues onto the next line's text when a PDF
@@ -1048,6 +1143,21 @@ export function classifyGeometric(lines: Line[], grid: IndentGrid, byPage?: Map<
     current.elements.push({ type: "action", text: clean });
   }
   placed(current, lines.length);
+
+  // An opening is kept only where the script is plainly under way: on a page
+  // with a scene heading, FADE IN or a speech on it. And only as narration: a
+  // name among its rows means the lines were not what they were taken for.
+  if (opening > 0) {
+    const els = scenes[0].elements;
+    const page = PAGE_OF_LINE.get(lines[contentStart]);
+    const onPage = (l: Line) => PAGE_OF_LINE.get(l) === page;
+    const underWay =
+      lines.some((l) => onPage(l) && (HEADING_RE.test(l.text.trim()) || /^FADE IN/.test(l.text.trim()))) ||
+      els.some((el) => el.type === "dialogue" && PLACE_OF_ROW.get(el)?.page === page);
+    if (underWay && els.slice(0, opening).every((el) => el.type === "action")) {
+      for (let k = 0; k < opening; k++) OPENING_ROWS.add(els[k]);
+    } else els.splice(0, opening);
+  }
   return scenes;
 }
 
@@ -1312,6 +1422,13 @@ export interface ParseResult {
    * a character's name. Unset when nothing was left out.
    */
   frontMatter?: { rows: number; cues: number };
+  /**
+   * Lines of narration kept from above the script's first scene heading, FADE
+   * IN or name, which is where a read by layout used to start (see
+   * openingStart). Counted as classified, before runs are joined. Unset when
+   * there are none.
+   */
+  opening?: number;
   grid: IndentGrid | null;
   /**
    * Set when the layout changes part-way and the document was read by more
@@ -1422,10 +1539,31 @@ function assemble(mode: ParseResult["mode"], grid: IndentGrid | null, scenes: Pa
     }
   }
 
+  const speakers = Object.keys(charLineCount).map((name) => name.toUpperCase());
+  const byLayout = mode === "geometric";
+
+  // An opening kept from above the line the read used to start at (see
+  // openingStart) answers to the same signs as any other. First, what the read
+  // started with before is judged exactly as it was: if that turns out to be
+  // front matter (a title that sat where a name would), the lines above it
+  // were the top of the same title page and go with it. If not, they are the
+  // script's from after the last sign of front matter among them (a byline, a
+  // contact line), like the opening of a document read any other way.
+  let opening = 0;
+  if (scenes[0]) while (opening < scenes[0].elements.length && OPENING_ROWS.has(scenes[0].elements[opening])) opening++;
+  if (opening > 0) {
+    const above = scenes[0].elements.slice(0, opening);
+    const from = scenes[0].elements.slice(opening);
+    const below = frontMatterRows([{ ...scenes[0], elements: from }, ...scenes.slice(1)], speakers, byLayout);
+    const gone = below > 0 ? opening : frontMatterRows([{ ...scenes[0], elements: above }], speakers);
+    scenes[0].elements = scenes[0].elements.slice(gone);
+    opening -= gone;
+  }
+
   // What comes before the script is left out of it: a title page, a cast list
   // (see frontMatterRows). Done on the lines as classified, before runs are
   // joined, and never past the first speech.
-  const front = frontMatterRows(scenes, Object.keys(charLineCount).map((name) => name.toUpperCase()), mode === "geometric");
+  const front = frontMatterRows(scenes, speakers, byLayout);
   let frontCues = 0;
   if (front > 0) {
     frontCues = scenes[0].elements.slice(0, front).filter((el) => el.type === "character").length;
@@ -1474,5 +1612,6 @@ function assemble(mode: ParseResult["mode"], grid: IndentGrid | null, scenes: Pa
 
   const result: ParseResult = { mode, grid, scenes, characters, totalElements, counts };
   if (front > 0) result.frontMatter = { rows: front, cues: frontCues };
+  if (opening > 0) result.opening = opening;
   return result;
 }

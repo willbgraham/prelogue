@@ -793,6 +793,8 @@ Deno.serve(async (req) => {
         runningHeads: parsed?.runningHeads ?? 0,
         // Lines left out from before the script starts (a title page, a cast list).
         frontMatter: parsed?.frontMatter?.rows ?? 0,
+        // Lines of narration kept from above the first scene heading (an opening with no FADE IN over it).
+        opening: parsed?.opening ?? 0,
         // Stretches of pages read by columns of their own, for a layout that
         // changes part-way; null for the usual script with one layout.
         columns: parsed?.columns ?? null,
@@ -955,6 +957,9 @@ Deno.serve(async (req) => {
       elements: parsed.totalElements,
       running_heads: parsed.runningHeads ?? 0,
       front_matter: parsed.frontMatter?.rows ?? 0,
+      // Lines of narration kept from above the first scene heading, on its page
+      // (an opening with no FADE IN over it); 0 for a script that starts at one.
+      opening: parsed.opening ?? 0,
       // How many stretches of pages were read by columns of their own (a
       // layout that changes part-way); 0 for the usual script with one layout.
       column_stretches: parsed.columns?.length ?? 0,
