@@ -4,6 +4,15 @@ import { creditsToVoice } from "../_shared/credits.ts";
 import { recordedLabels } from "../_shared/chosenVoices.ts";
 import { inBackground, raiseAlert } from "../_shared/opsAlert.ts";
 import {
+  HOLD_AT,
+  refusalAlert,
+  refusedBefore,
+  remember,
+  textRefused,
+  unreviewedFor,
+  type Refusal,
+} from "../_shared/voiceRefusals.ts";
+import {
   EMOTION_MODEL,
   EMOTION_MODEL_BEFORE,
   emotionLine,
@@ -55,6 +64,16 @@ const MAX_NEW_PER_RUN = 80; // generation cap per invocation (resumable)
 //     of a 1,292-line read stayed silent. The answer is a stand-in: a house
 //     voice of the same sort reads the line, stored where the chosen voice's
 //     clip would be, and the writer is told (stand_ins in the reply).
+//
+// And a third, a month later (Dec 28, 2026), which is not the voice's doing:
+//
+//  3. The provider's own content rules refuse the TEXT (403
+//     content_against_policy), whatever voice is asked. That answer is final:
+//     no house voice and no other model is asked to read the passage instead,
+//     it is remembered and never sent again by any read, and a writer whose
+//     reads keep being refused is put on hold until someone has looked. See
+//     _shared/voiceRefusals.ts for why (the provider warned the studio's own
+//     account after one read's passages were each sent again and again).
 const TTS_TRIES = 4; // one request plus three more for answers that pass in a moment
 const LINE_WAIT_MS = 8_000; // …but never more than this much waiting on one line
 // Stop starting new batches after this long and hand the rest back as
@@ -263,6 +282,7 @@ type Clip = { key: string; path: string };
 type Job = Clip & {
   voiceId: string;
   text: string;
+  hash: string; // of the passage as written (no emotion tag): what a refusal is remembered by
   settings: Record<string, number>;
   model?: string;
   // An emotion line only: the model that voiced these lines before the current
@@ -273,7 +293,8 @@ type Job = Clip & {
 };
 type Made =
   | ({ ok: true; voiceUsed: string; understudy: boolean } & Clip)
-  | { ok: false; status: number; reason: string };
+  // refused: the provider's content rules blocked the text itself (final).
+  | { ok: false; status: number; reason: string; refused?: true };
 type Voiced =
   | { ok: true; audio: Uint8Array; understudy: boolean }
   | { ok: false; status: number; reason: string };
@@ -289,7 +310,8 @@ async function voiceLine(voiceId: string, job: Job): Promise<Voiced> {
   const giveUpAt = Date.now() + LINE_WAIT_MS;
   const first = await speak(voiceId, job, job.settings, giveUpAt);
   if (first.ok) return { ...first, understudy: false };
-  if (!job.before) return first;
+  // The text itself was refused: the model before is not asked to read it instead.
+  if (!job.before || textRefused(first.status, first.reason)) return first;
   console.error(
     `${job.model} ${first.status} for ${job.path} — ${first.reason || "no reason given"}; asking ${job.before.model}`
   );
@@ -313,6 +335,11 @@ async function ttsAndUpload(
   let said = await voiceLine(job.voiceId, job);
   if (!said.ok) {
     console.error(`TTS ${said.status} for ${job.path} — ${said.reason || "no reason given"}`);
+    if (textRefused(said.status, said.reason)) {
+      // The provider's content rules blocked the text. No house voice is asked
+      // to read it instead: that would be the same text, sent again.
+      return { ok: false, status: said.status, reason: said.reason, refused: true };
+    }
     if (!voiceDeclined(said.status, said.reason)) {
       return { ok: false, status: said.status, reason: said.reason };
     }
@@ -321,6 +348,11 @@ async function ttsAndUpload(
     if (!standIn || !again || !again.ok) {
       if (again && !again.ok) {
         console.error(`stand-in ${standIn}: TTS ${again.status} for ${job.path} — ${again.reason}`);
+        // The chosen voice couldn't be used at all, and the house voice was
+        // refused for what the passage says: that is final too.
+        if (textRefused(again.status, again.reason)) {
+          return { ok: false, status: again.status, reason: again.reason, refused: true };
+        }
       }
       // Report the stand-in's answer only when it says something new (the
       // account is out of quota, say); otherwise the line was "declined".
@@ -630,6 +662,7 @@ Deno.serve(async (req) => {
       voice_id: string;
       audio_path: string;
       audio_key: string; // voiceId/hash(/settingsTag) for existence checks
+      text_hash: string; // of the passage alone: what a content refusal is remembered by
       before?: Clip; // emotion lines: the clip the model before would have made
       settings: Record<string, number>; // ElevenLabs voice_settings for this line
       tts_text: string; // what's sent to TTS (emotion lines carry a "[tag] " prefix)
@@ -673,6 +706,7 @@ Deno.serve(async (req) => {
             voice_id: voiceId,
             audio_path: clip.path,
             audio_key: clip.key,
+            text_hash: hash,
             before: tagBefore ? clipNamed(voiceId, hash, tagBefore) : undefined,
             settings: body,
             tts_text: `${ttsPrefix ?? ""}${norm}`,
@@ -694,6 +728,7 @@ Deno.serve(async (req) => {
             voice_id: voiceId,
             audio_path: clip.path,
             audio_key: clip.key,
+            text_hash: hash,
             before: tagBefore ? clipNamed(voiceId, hash, tagBefore) : undefined,
             settings: body,
             tts_text: `${ttsPrefix ?? ""}${norm}`,
@@ -758,6 +793,7 @@ Deno.serve(async (req) => {
           key: e.audio_key,
           voiceId: e.voice_id,
           text: e.tts_text, // emotion lines carry their "[tag] " prefix
+          hash: e.text_hash,
           path: e.audio_path,
           settings: e.settings,
           model: e.model,
@@ -839,8 +875,39 @@ Deno.serve(async (req) => {
     const voiced = (j: Job) =>
       existing.has(j.key) || (!retake && !!j.before && existing.has(j.before.key));
 
+    // What the read lacks…
+    const unvoiced = [...distinctJobs.entries()].filter(([, j]) => !voiced(j));
+    // …less the passages the provider's content rules have refused before, in
+    // this read or any other. Those are never sent again, on any voice (see
+    // _shared/voiceRefusals.ts): they are not misses, they are left out.
+    const refusedHashes = unvoiced.length
+      ? (await refusedBefore(supabase, unvoiced.map(([, j]) => j.hash))).known
+      : new Set<string>();
+    // Lines of this read with no clip because their passage was refused, by
+    // their place in the script (the manifest's element_index). The count is
+    // for what the writer is told; the places are for the player, which
+    // passes over these lines instead of waiting for them.
+    const refusedAt = (): number[] =>
+      entries
+        .filter(
+          (e) =>
+            refusedHashes.has(e.text_hash) &&
+            !existing.has(e.audio_key) &&
+            !(e.before && existing.has(e.before.key))
+        )
+        .map((e) => e.element_index);
+    const orNone = (at: number[]) => (at.length ? at : undefined);
     // Generate the misses, capped per run (resumable).
-    const allMisses = [...distinctJobs.entries()].filter(([, j]) => !voiced(j));
+    const allMisses = unvoiced.filter(([, j]) => !refusedHashes.has(j.hash));
+    // A writer whose reads have had HOLD_AT passages refused that nobody has
+    // looked at yet is on hold: nothing more of theirs is sent until someone
+    // has. Asked only when there is something to send. The demo is the
+    // studio's own text and is never held.
+    let unreviewed =
+      allMisses.length && script_id !== DEMO_SCRIPT_ID
+        ? await unreviewedFor(supabase, script.writer_id as string)
+        : 0;
+    let held = unreviewed >= HOLD_AT;
     // …and where a line has a take from the model before, a retake asks
     // neither that model to stand in (it would write over the take the read
     // has now) nor a house voice (the line has a take in the voice its writer
@@ -855,6 +922,8 @@ Deno.serve(async (req) => {
       }
     }
     let toDo = allMisses.slice(0, MAX_NEW_PER_RUN);
+    // On hold: this run sends nothing, so nothing is priced, checked or charged.
+    if (held) toDo = [];
 
     // Server-side budget for DEMO generation. The demo is deliberately open
     // (anyone can re-cast voices) and the only client-side cap is localStorage,
@@ -915,7 +984,7 @@ Deno.serve(async (req) => {
       // whole job is priced too: every line the read still lacks, and what
       // voicing all of them will be charged.
       const pending = demoBudgetExceeded ? [] : allMisses;
-      const meterAll = !isDemoScript && !serviceBearer && !locked && pending.length > 0;
+      const meterAll = !held && !isDemoScript && !serviceBearer && !locked && pending.length > 0;
       const creditsToFinish = meterAll
         ? creditsToVoice(pending.map(([, j]) => j.text?.length ?? 0), MAX_NEW_PER_RUN)
         : 0;
@@ -939,6 +1008,13 @@ Deno.serve(async (req) => {
           // to say what a read needs before it can be played or exported whole.
           missing_lines: pending.length,
           credits_to_finish: creditsToFinish,
+          // Lines left out because the provider's content rules refused their
+          // passage (never counted as missing: they will not be voiced), and
+          // whether this writer's voicing is on hold while someone looks (then
+          // missing_lines are waiting, and nothing is priced).
+          refused_lines: refusedAt().length || undefined,
+          refused_elements: orNone(refusedAt()),
+          held: held || undefined,
           cached: allMisses.length === 0,
           // Lets the export worker find the read's manifest without triggering
           // generation (it runs as service role, which is credit-exempt).
@@ -1018,28 +1094,65 @@ Deno.serve(async (req) => {
     const failures: { status: number; reason: string }[] = [];
     let failed = 0;
     let attempted = 0;
+    // Passages the provider's content rules refused in this run, by hash.
+    const refusedNow = new Map<string, Refusal>();
     const stopAt = Date.now() + RUN_BUDGET_MS;
 
     for (let i = 0; i < toDo.length; i += BATCH_SIZE) {
       // Out of time for this run (the provider is slow or refusing): what's
       // left is reported as `remaining` and the caller asks again.
       if (i > 0 && Date.now() > stopAt) break;
-      const batch = toDo.slice(i, i + BATCH_SIZE);
-      attempted += batch.length;
-      const results = await Promise.all(
-        batch.map(([, job]) => ttsAndUpload(job, supabase, standInFor))
-      );
-      results.forEach((made, j) => {
-        if (made.ok) {
-          generatedKeys.add(batch[j][0]);
-          madeNow.set(batch[j][0], { key: made.key, path: made.path });
-          spokenBy.set(made.key, made.voiceUsed);
-          if (made.understudy) onUnderstudy++;
-        } else {
-          failed++;
-          failures.push({ status: made.status, reason: made.reason });
-        }
-      });
+      // Enough of this writer's passages have now been refused: stop sending.
+      if (held) break;
+      const slice = toDo.slice(i, i + BATCH_SIZE);
+      attempted += slice.length;
+      // The same words in two voices are asked one voice at a time, so that
+      // words refused in the first voice are not sent in the second.
+      const worded = new Set<string>();
+      const firstVoice: typeof slice = [];
+      const otherVoices: typeof slice = [];
+      for (const item of slice) {
+        (worded.has(item[1].hash) ? otherVoices : firstVoice).push(item);
+        worded.add(item[1].hash);
+      }
+      for (const group of [firstVoice, otherVoices]) {
+        // Nor are words refused a moment ago, earlier in this run.
+        const batch = group.filter(([, job]) => !refusedHashes.has(job.hash));
+        const results = await Promise.all(
+          batch.map(([, job]) => ttsAndUpload(job, supabase, standInFor))
+        );
+        results.forEach((made, j) => {
+          if (made.ok) {
+            generatedKeys.add(batch[j][0]);
+            madeNow.set(batch[j][0], { key: made.key, path: made.path });
+            spokenBy.set(made.key, made.voiceUsed);
+            if (made.understudy) onUnderstudy++;
+          } else if (made.refused) {
+            // Not a failure to try again: the passage is left out from here on.
+            const job = batch[j][1];
+            refusedHashes.add(job.hash);
+            refusedNow.set(job.hash, {
+              text_hash: job.hash,
+              script_id,
+              writer_id: script.writer_id as string,
+              voice_id: job.voiceId,
+              chars: job.text?.length ?? 0,
+              reason: made.reason,
+            });
+          } else {
+            failed++;
+            failures.push({ status: made.status, reason: made.reason });
+          }
+        });
+      }
+      if (script_id !== DEMO_SCRIPT_ID && unreviewed + refusedNow.size >= HOLD_AT) held = true;
+    }
+
+    // Remember what was refused, so that no later run, voice or read sends it
+    // again.
+    if (refusedNow.size) {
+      await remember(supabase, [...refusedNow.values()]);
+      unreviewed += refusedNow.size;
     }
 
     // Index what we just made, so the next run sees it as cached (and nobody
@@ -1134,6 +1247,12 @@ Deno.serve(async (req) => {
       await supabase.rpc("release_generation_lock", { p_script: lockScriptId });
     }
 
+    // Lines this run did not send. On hold they are waiting, and asking again
+    // will not voice them: `done` below says so, as it does for the demo's
+    // budget, so no caller asks for ever. They are still counted here: a
+    // reply of "nothing remaining, done" is what a finished read says, and on
+    // it a player walks every unvoiced line in silence and an export card
+    // starts an export of part of a read.
     const remaining = allMisses.length - attempted;
 
     // Lines of this read that a house voice is standing in for (from this run
@@ -1192,6 +1311,32 @@ Deno.serve(async (req) => {
         })
       );
     }
+    // The provider's content rules refused passages in this run. Tell the team
+    // now (at most once an hour for a writer, and again if it reaches a hold):
+    // on Dec 28, 2026 the first anyone knew was the provider's own warning.
+    if (refusedNow.size) {
+      const writer = script.writer_id as string;
+      const at = new Date().toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: "America/New_York",
+      });
+      inBackground(
+        raiseAlert(supabase, {
+          name: `Voice content ${held ? "hold" : "refused"} ${writer.slice(0, 8)}`,
+          quietMinutes: 60,
+          message: refusalAlert({
+            at,
+            scriptId: script_id,
+            writerId: writer,
+            refusedNow: refusedNow.size,
+            unreviewed,
+            held,
+            reason: [...refusedNow.values()][0]?.reason ?? "",
+          }),
+        })
+      );
+    }
     return new Response(
       JSON.stringify({
         success: true,
@@ -1204,17 +1349,24 @@ Deno.serve(async (req) => {
         mode,
         total_lines: entries.length,
         generated_now: generatedKeys.size,
-        already_cached: entries.length - allMisses.length,
+        already_cached: entries.length - unvoiced.length,
         failed,
         failed_reason: failedReason,
         stand_ins: standIns.length || undefined,
         stand_in_roles: standInRoles.length ? standInRoles : undefined,
+        // Lines left out because the provider's content rules refused their
+        // passage (in this run or before), and whether this writer's voicing
+        // is on hold while someone looks. Neither is counted in `failed`.
+        refused_lines: refusedAt().length || undefined,
+        refused_elements: orNone(refusedAt()),
+        held: held || undefined,
         // Emotion lines of this run that the model before had to voice.
         emotion_lines_on_v3: onUnderstudy || undefined,
         remaining,
         // Budget-capped demo runs report done so clients don't retry-loop a
-        // ceiling that won't lift until tomorrow.
-        done: demoBudgetExceeded ? true : remaining === 0,
+        // ceiling that won't lift until tomorrow. So does a run on hold: no
+        // more is voiced until someone has looked.
+        done: demoBudgetExceeded || held ? true : remaining === 0,
         demo_budget_exceeded: demoBudgetExceeded || undefined,
         credits_spent: creditsSpent || undefined,
         credits_left: creditsLeft ?? undefined,
