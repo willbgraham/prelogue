@@ -128,19 +128,23 @@ function clipKey(row: ScriptRow, voices: VoiceConfig | null | undefined): string
  * passes over it instead of waiting for it. The count is never more than both
  * figures allow, so a line the server has not reached yet is never passed over
  * for one that has failed.
+ *
+ * Lines refused for their content (`refused`) are neither: the server names
+ * them itself and counts them in neither figure, so they are left out here.
  */
 export function failedRows(
   rows: ScriptRow[],
   cues: Map<number, unknown>,
   failed: number,
   remaining: number,
-  voices?: VoiceConfig | null
+  voices?: VoiceConfig | null,
+  refused?: ReadonlySet<number>
 ): Set<number> {
   const out = new Set<number>();
   if (!(failed > 0)) return out;
   const order = new Map<string, number[]>();
   for (const row of rows) {
-    if (!isVoiceable(row) || cues.has(row.elementIndex)) continue;
+    if (!isVoiceable(row) || cues.has(row.elementIndex) || refused?.has(row.elementIndex)) continue;
     const k = clipKey(row, voices);
     const at = order.get(k);
     if (at) at.push(row.elementIndex);
@@ -179,6 +183,8 @@ export class VoicingSession {
   private manifestPath: string | null;
   private lastRound: VoiceRound | null = null;
   private failed = new Set<number>();
+  /** Rows left out for their content: never voiced, so never waited for. */
+  private refused = new Set<number>();
   private refreshing: Promise<void> | null = null;
   private refreshAgain = false;
   /** The run the reading in hand began after (a newer one means it must read again). */
@@ -233,11 +239,13 @@ export class VoicingSession {
 
   /**
    * What the player does at a row with no clip: wait while the read is being
-   * voiced, pass over a line the server couldn't voice, or stop at the edge of
-   * what is voiced when voicing can't go on by itself.
+   * voiced, pass over a line the server couldn't voice or was refused, or stop
+   * at the edge of what is voiced when voicing can't go on by itself.
    */
   gapAction(row: ScriptRow): GapAction {
-    if (!isVoiceable(row) || this.failed.has(row.elementIndex)) return "skip";
+    if (!isVoiceable(row) || this.failed.has(row.elementIndex) || this.refused.has(row.elementIndex)) {
+      return "skip";
+    }
     switch (this.state.phase) {
       case "running":
       case "paused": // carries on when the page or the connection comes back
@@ -247,8 +255,9 @@ export class VoicingSession {
         return "stop";
       case "done":
         // Lines it tried and gave up on are passed over; if it stopped short of
-        // the end (the provider refusing everything, the demo's daily budget),
-        // the read stops at the edge rather than walking hundreds of silent lines.
+        // the end (the provider refusing everything, the demo's daily budget,
+        // the writer's voicing on hold), the read stops at the edge rather than
+        // walking hundreds of silent lines.
         return (this.state.result?.remaining ?? 0) > 0 ? "stop" : "skip";
     }
   }
@@ -291,6 +300,8 @@ export class VoicingSession {
 
   private onRound(r: VoiceRound): void {
     this.lastRound = r;
+    // Known at once, before the manifest is read again: a refused row has no clip to wait for.
+    this.refused = new Set(r.refusedElements);
     this.retries = 0;
     this.renewedSignIn = false;
     if (r.manifestPath) this.manifestPath = r.manifestPath;
@@ -421,7 +432,14 @@ export class VoicingSession {
     if (this.cancelled || !cues) return;
     this.cues = cues;
     this.failed = round
-      ? failedRows(this.o.rows, cues, round.failed, round.remaining, this.o.voicesInForce ?? this.o.voiceConfig)
+      ? failedRows(
+          this.o.rows,
+          cues,
+          round.failed,
+          round.remaining,
+          this.o.voicesInForce ?? this.o.voiceConfig,
+          new Set(round.refusedElements)
+        )
       : new Set();
     this.o.onCues?.(cues);
   }

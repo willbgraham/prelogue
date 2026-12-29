@@ -15,6 +15,8 @@ import {
   READ_CHANGED_EVENT,
   readVoiceNeed,
   unvoicedMessage,
+  refusedMessage,
+  heldMessage,
   voiceRead,
   type VoiceNeed,
 } from "@/lib/shared/voiceCues";
@@ -351,6 +353,17 @@ export function ExportReadCard({
         shouldCancel: () => !aliveRef.current,
       });
       if (run.cancelled || !aliveRef.current) return;
+      // The writer's voicing went on hold during this run: the lines waiting are
+      // not failures, and asking again will not voice them. The note above the
+      // buttons says why (said here too if what the read needs can't be read).
+      if (run.held) {
+        setVoicing(null);
+        const left = await readVoiceNeed(supabase, scriptId);
+        if (!aliveRef.current) return;
+        setNeed(left);
+        setError(left?.held ? "The export wasn’t started." : `${heldMessage()} The export wasn’t started.`);
+        return;
+      }
       const missing = run.failed + run.remaining;
       if (missing > 0) {
         setVoicing(null);
@@ -364,6 +377,8 @@ export function ExportReadCard({
         credits: 0,
         balance: run.creditsLeft ?? n?.balance ?? 0,
         total: run.total || n?.total || 0,
+        refused: run.refusedLines ?? n?.refused ?? 0,
+        held: false,
       }));
     } catch (e) {
       if (!aliveRef.current) return;
@@ -399,6 +414,8 @@ export function ExportReadCard({
     if (!aliveRef.current) return;
     setChecking(null);
     setNeed(fresh);
+    // On hold with lines still to voice: pressing can't voice them. The note says why.
+    if (fresh?.held && fresh.lines > 0) return;
     // Voiced in full, or the server couldn't say (the job itself checks again).
     if (!fresh || fresh.lines === 0) return dispatch(kind);
     if (fresh.credits > fresh.balance) {
@@ -438,6 +455,8 @@ export function ExportReadCard({
   }, [busy, confirm]);
   // "Not voiced yet" for a read that has barely been started, a line count otherwise.
   const unvoiced = need && need.lines > 0 ? need : null;
+  // Voicing on hold with lines waiting: nothing here can voice them, so no export yet.
+  const onHold = !!unvoiced && unvoiced.held;
   const wholeRead = !!unvoiced && (unvoiced.total === 0 || unvoiced.lines >= unvoiced.total * 0.9);
 
   return (
@@ -462,7 +481,17 @@ export function ExportReadCard({
       {unlocked && (
         <div className="mt-4 space-y-4 text-sm">
           {/* Said before a button is pressed: what pressing it will voice, and for how many credits. */}
-          {unvoiced && !voicing && !confirm && !short && (
+          {onHold && !voicing && (
+            <p className="rounded-lg border border-brick/40 bg-brick/5 px-3 py-2 text-brick">
+              {`${heldMessage()} An export is made from the whole read, so it can’t start until then.`}
+            </p>
+          )}
+          {need && need.refused > 0 && !onHold && !voicing && (
+            <p className="rounded-lg border border-tan bg-elevated px-3 py-2 text-taupe">
+              {`${refusedMessage(need.refused)} An export is made without ${need.refused === 1 ? "it" : "them"}.`}
+            </p>
+          )}
+          {unvoiced && !onHold && !voicing && !confirm && !short && (
             <p className="rounded-lg border border-tan bg-elevated px-3 py-2 text-taupe">
               {wholeRead
                 ? "Your read hasn’t been voiced yet."

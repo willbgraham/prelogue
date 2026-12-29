@@ -6,6 +6,8 @@ import {
   announceReadChanged,
   buildRows,
   unvoicedMessage,
+  refusedMessage,
+  heldMessage,
   DEFAULT_AMBIENCE_VOLUME,
 } from "@/lib/shared";
 import type { AmbienceConfig, ParsedScript, VoiceCueEntry, VoiceConfig } from "@/lib/shared";
@@ -230,12 +232,18 @@ export function TableReadPlayer({
   const [error, setError] = useState<string | null>(null);
   // Lines the voice provider couldn't generate, and why. Surfaced as a
   // retryable banner instead of the read silently skipping those lines.
-  const [genWarn, setGenWarn] = useState<{ missing: number; reason?: VoiceFailReason } | null>(
-    null
-  );
+  const [genWarn, setGenWarn] = useState<{
+    missing: number;
+    reason?: VoiceFailReason;
+    /** Not failures: lines waiting while the writer's voicing is on hold. */
+    held?: boolean;
+  } | null>(null);
   // Lines a house voice is reading because the chosen voice wouldn't. The read
   // is whole; the writer is told so they can re-cast the role if they'd rather.
   const [standInNote, setStandInNote] = useState<{ lines: number; roles: string[] } | null>(null);
+  // Lines the voice provider's content rules refused (left out of the read, and
+  // nothing to retry), or the writer's voicing on hold because of them.
+  const [refusedNote, setRefusedNote] = useState<{ lines: number; held: boolean } | null>(null);
   // Out of credits: shown with a top-up link instead of a raw error string.
   const [creditWall, setCreditWall] = useState<{ needed: number; balance: number } | null>(null);
   // "This will use N credits" — asked before any spend, never after.
@@ -801,6 +809,7 @@ export function TableReadPlayer({
       setError(null);
       setGenWarn(null);
       setStandInNote(null);
+      setRefusedNote(null);
       setCreditWall(null);
       setPreviewStop(false);
       const session: VoicingSession = new VoicingSession(key, {
@@ -837,9 +846,14 @@ export function TableReadPlayer({
             previewMaxIdxRef.current = cues.size > 0 ? maxIdx : lockedRef.current ? -1 : Infinity;
             const r = st.result;
             const missing = r ? r.failed + r.remaining : 0;
-            setGenWarn(missing > 0 ? { missing, reason: r?.failedReason } : null);
+            setGenWarn(missing > 0 ? { missing, reason: r?.failedReason, held: !!r?.held } : null);
             setStandInNote(
               r && (r.standIns ?? 0) > 0 ? { lines: r.standIns ?? 0, roles: r.standInRoles ?? [] } : null
+            );
+            setRefusedNote(
+              r && (r.held || (r.refusedLines ?? 0) > 0)
+                ? { lines: r.refusedLines ?? 0, held: !!r.held }
+                : null
             );
           }
           if (st.phase !== "running") {
@@ -1340,7 +1354,8 @@ export function TableReadPlayer({
         </div>
       )}
 
-      {genWarn && (
+      {/* On hold, the writer is told why below; a retry would voice nothing. */}
+      {genWarn && !(genWarn.held && isOwner) && (
         <div
           role="status"
           className="flex flex-wrap items-center gap-2 border-t border-tan/40 bg-brick/5 px-4 py-2 text-sm text-brick"
@@ -1356,6 +1371,27 @@ export function TableReadPlayer({
           >
             Retry
           </button>
+        </div>
+      )}
+
+      {/* The writer's to know: what was left out and why, or that voicing is paused.
+          No Retry: a refused passage is never sent again, and a hold lifts only
+          when someone at the studio has looked. */}
+      {refusedNote && isOwner && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 border-t border-tan/40 bg-brick/5 px-4 py-2 text-sm text-brick"
+        >
+          <span>{refusedNote.held ? heldMessage() : refusedMessage(refusedNote.lines)}</span>
+          {/* The hold note is why the read stops where it does: it stays. */}
+          {!refusedNote.held && (
+            <button
+              onClick={() => setRefusedNote(null)}
+              className="text-xs text-muted hover:text-ink"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 

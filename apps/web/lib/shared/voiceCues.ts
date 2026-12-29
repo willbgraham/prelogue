@@ -75,6 +75,18 @@ export interface VoiceRunResult {
    */
   standIns?: number;
   standInRoles?: string[];
+  /**
+   * Lines left out of this read because the voice provider's content rules
+   * refused their text. They are not failures: a refused passage is never sent
+   * again, on any voice, so there is nothing to retry and no other voice to choose.
+   */
+  refusedLines?: number;
+  /**
+   * The writer's voicing is on hold: enough of their passages have been refused
+   * that nothing more of theirs is sent until someone at the studio has looked.
+   * The lines waiting are counted in `remaining`; asking again will not voice them.
+   */
+  held?: boolean;
 }
 
 /**
@@ -93,6 +105,22 @@ export function unvoicedMessage(missing: number, reason?: VoiceFailReason): stri
     return `${lines} couldn’t be voiced: the voice chosen for ${them} wouldn’t read ${them}. Choosing another voice for that role will fix it.`;
   }
   return `${lines} couldn’t be voiced just now.`;
+}
+
+/**
+ * What to say when the voice provider's content rules refused lines. Until Dec
+ * 2026 these were reported as "the voice wouldn’t read them, choose another",
+ * which sent the same refused text to the provider again on every new voice.
+ */
+export function refusedMessage(lines: number): string {
+  return lines === 1
+    ? "1 line isn’t in this read: the voice service refused its text under its content rules, so it can’t be voiced as written."
+    : `${lines} lines aren’t in this read: the voice service refused their text under its content rules, so they can’t be voiced as written.`;
+}
+
+/** What to say to a writer whose voicing is on hold. */
+export function heldMessage(): string {
+  return "Voicing is paused on your account. The voice service refused several passages under its content rules, and we look at them before sending it anything more. Write to hello@prelogue.studio if you need it sooner.";
 }
 
 /** The body of a function's non-2xx answer: supabase-js hands back only "non-2xx" and keeps the answer in `context`. */
@@ -144,6 +172,10 @@ export interface VoiceNeed {
   balance: number;
   /** Lines in the read altogether (0 if the server didn't say). */
   total: number;
+  /** Lines the voice provider's content rules refused: never voiced, and not counted in `lines`. */
+  refused: number;
+  /** The writer's voicing is on hold: `lines` are waiting and nothing will voice them yet. */
+  held: boolean;
 }
 
 /**
@@ -163,15 +195,17 @@ export async function readVoiceNeed(
     const num = (v: unknown) => (typeof v === "number" && isFinite(v) && v > 0 ? v : 0);
     const balance = num(d.balance);
     const total = num(d.total_lines);
+    const refused = num(d.refused_lines);
+    const held = d.held === true;
     if (typeof d.missing_lines === "number") {
-      return { lines: num(d.missing_lines), credits: num(d.credits_to_finish), balance, total };
+      return { lines: num(d.missing_lines), credits: num(d.credits_to_finish), balance, total, refused, held };
     }
     // A server from before it priced the whole job: it speaks only of the next
     // run, so the rest is scaled up from it.
     const next = num(d.new_lines);
     const lines = next + num(d.remaining_after_run);
     const credits = next > 0 ? Math.ceil((num(d.credits_needed) * lines) / next) : 0;
-    return { lines, credits, balance, total };
+    return { lines, credits, balance, total, refused, held };
   } catch {
     return null;
   }
@@ -190,6 +224,12 @@ export interface VoiceRound {
   total: number;
   locked: boolean;
   done: boolean;
+  /**
+   * Where the lines left out for their content are (the manifest's
+   * element_index): every one in the read, from this run or before. They will
+   * never have a clip, so a player passes over them instead of waiting.
+   */
+  refusedElements: number[];
 }
 
 export interface VoiceReadOptions {
@@ -297,6 +337,9 @@ export async function voiceRead(
       failed_reason?: VoiceFailReason;
       stand_ins?: number;
       stand_in_roles?: unknown[];
+      refused_lines?: number;
+      refused_elements?: unknown[];
+      held?: boolean;
     } | null;
 
     if (initialMisses < 0) initialMisses = generated + failed + remaining;
@@ -317,6 +360,9 @@ export async function voiceRead(
       // figure is the read's figure.
       standIns: Number(said?.stand_ins ?? 0),
       standInRoles: Array.isArray(said?.stand_in_roles) ? said.stand_in_roles.map(String) : [],
+      // Counted over the whole read each run too.
+      refusedLines: Number(said?.refused_lines ?? 0),
+      held: said?.held === true,
     };
     onRound?.({
       manifestPath,
@@ -326,6 +372,9 @@ export async function voiceRead(
       total: finalStats.total,
       locked: finalStats.locked,
       done: !!(data as { done?: boolean } | null)?.done,
+      refusedElements: Array.isArray(said?.refused_elements)
+        ? said.refused_elements.map(Number).filter((n) => Number.isInteger(n) && n >= 0)
+        : [],
     });
     if ((data as any)?.done) break;
     // No progress this round — every attempt failed (the voice provider is
@@ -362,6 +411,8 @@ export async function prepareVoiceCues(
     failedReason: run.failedReason,
     standIns: run.standIns,
     standInRoles: run.standInRoles,
+    refusedLines: run.refusedLines,
+    held: run.held,
   };
 
   onResult?.(finalStats);
