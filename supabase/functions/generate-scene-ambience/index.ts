@@ -9,6 +9,15 @@
 // Re-generating an unchanged prompt returns the cached file and spends nothing.
 // The client saves the resulting path into scripts.ambience_config itself.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import {
+  HELD_WORDS,
+  REFUSED_DESCRIPTION_WORDS,
+  maySend,
+  noteRefusal,
+  reasonFrom,
+  refusalKey,
+  textRefused,
+} from "../_shared/voiceRefusals.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -144,6 +153,16 @@ Deno.serve(async (req) => {
     const cached = (existing ?? []).some((o) => o.name === filename);
 
     if (!cached) {
+      // The script's writer on hold: nothing of theirs goes to ElevenLabs. And
+      // a description it refused for its content is not sent again (the rules
+      // are in _shared/voiceRefusals.ts). A bed made already still plays. The
+      // answer is a 200 with the words: the page shows a 200's words as they are.
+      const writerId = script.writer_id as string;
+      const refusedAs = await refusalKey(kind === "music" ? "scene music" : "scene sound", cleanPrompt);
+      const may = await maySend(supabase, writerId, refusedAs);
+      if (may === "held") return json({ error: HELD_WORDS, held: true });
+      if (may === "refused") return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true });
+
       let made: Made;
       if (kind === "music") {
         const body = {
@@ -184,6 +203,28 @@ Deno.serve(async (req) => {
       }
       if (!made.ok) {
         console.error(`ambience ${kind} TTS ${made.status}: ${made.detail.slice(0, 300)}`);
+        let said: unknown = null;
+        try {
+          said = JSON.parse(made.detail);
+        } catch {
+          // not JSON: no code to read
+        }
+        const reason = reasonFrom(said);
+        if (textRefused(made.status, reason)) {
+          await noteRefusal(
+            supabase,
+            {
+              text_hash: refusedAs,
+              script_id,
+              writer_id: writerId,
+              voice_id: kind === "music" ? "scene music" : "scene sound",
+              chars: cleanPrompt.length,
+              reason,
+            },
+            "ambience"
+          );
+          return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true });
+        }
         return json({ error: `Generation failed (${made.status})` }, 502);
       }
       const { error: upErr } = await supabase.storage

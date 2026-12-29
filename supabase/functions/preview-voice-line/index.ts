@@ -15,6 +15,14 @@ import {
   isAudio,
   speechRequest,
 } from "../_shared/speech.ts";
+import {
+  HELD_WORDS,
+  REFUSED_LINE_WORDS,
+  maySend,
+  noteRefusal,
+  reasonFrom,
+  textRefused,
+} from "../_shared/voiceRefusals.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -234,6 +242,16 @@ Deno.serve(async (req) => {
     const cached = !!playing;
 
     if (!cached) {
+      // A writer on hold sends nothing to the provider, and a line it refused
+      // for its content is never sent again, on any voice (the rules are in
+      // _shared/voiceRefusals.ts). Asked before anything is charged. A clip
+      // that is there already still plays: that sends nothing. The demo is the
+      // studio's own script and is never held.
+      const writerId = script.writer_id as string;
+      const may = await maySend(supabase, script_id === DEMO_SCRIPT_ID ? null : writerId, hash);
+      if (may === "held") return json({ error: HELD_WORDS, held: true });
+      if (may === "refused") return json({ error: REFUSED_LINE_WORDS, refused: true });
+
       // Credits: a single line is well under one credit, so accumulate preview
       // characters on the writer and only debit per full 1,000. Auditioning a
       // dozen voices on one line costs ~2 credits, not 12. Cached previews are
@@ -286,8 +304,11 @@ Deno.serve(async (req) => {
           return json({ error: "The demo has hit its voice budget — try again later." }, 429);
         }
       }
-      // One request of one model: the clip, or the status it was refused with.
-      const ask = async (askModel: string): Promise<Uint8Array | number> => {
+      // One request of one model: the clip, or the status it was refused with
+      // and the provider's reason (its code and words, never the line's).
+      type No = { status: number; reason: string };
+      const isNo = (answer: Uint8Array | No): answer is No => !(answer instanceof Uint8Array);
+      const ask = async (askModel: string): Promise<Uint8Array | No> => {
         const request = speechRequest(ELEVENLABS_BASE, vid!, {
           text: ttsText,
           model: askModel,
@@ -302,29 +323,51 @@ Deno.serve(async (req) => {
           },
           body: JSON.stringify(request.body),
         });
-        if (!res.ok) return res.status;
+        if (!res.ok) return { status: res.status, reason: reasonFrom(await res.json().catch(() => null)) };
         const bytes = new Uint8Array(await res.arrayBuffer());
         // "Fine", with nothing to play, is not a clip (and is never stored).
-        return isAudio(res.headers.get("content-type"), bytes.byteLength) ? bytes : res.status;
+        return isAudio(res.headers.get("content-type"), bytes.byteLength) ? bytes : { status: res.status, reason: "" };
       };
       playing = clip;
-      let made: Uint8Array | number;
+      let made: Uint8Array | No;
       if (clipBefore) {
         // An emotion line: whatever the current model answers that isn't a
         // clip (0: no answer at all), the model before is asked for the line,
         // as generate-voice-cues does, and the clip takes that model's name.
-        made = await ask(model).catch(() => 0);
-        if (typeof made === "number") {
-          console.error(`preview ${model} ${made} for ${clip.path}; asking ${EMOTION_MODEL_BEFORE}`);
+        // Unless it was the words that were refused: the model before would be
+        // sent the same words.
+        made = await ask(model).catch((): No => ({ status: 0, reason: "" }));
+        if (isNo(made) && !textRefused(made.status, made.reason)) {
+          console.error(`preview ${model} ${made.status} for ${clip.path}; asking ${EMOTION_MODEL_BEFORE}`);
           playing = clipBefore;
           made = await ask(EMOTION_MODEL_BEFORE);
         }
       } else {
         made = await ask(model);
       }
-      if (typeof made === "number") {
-        console.error(`preview TTS ${made} for ${playing.path}`);
-        return json({ error: `Voice generation failed (${made})` }, 502);
+      if (isNo(made)) {
+        if (textRefused(made.status, made.reason)) {
+          // Final: remembered, the team told, no other voice or model asked.
+          console.error(
+            `preview TTS ${made.status} for ${playing.path}: the text was refused (${made.reason.split(" ")[0]})`
+          );
+          await noteRefusal(
+            supabase,
+            {
+              text_hash: hash,
+              script_id,
+              writer_id: writerId,
+              voice_id: vid!,
+              chars: target.text.length,
+              reason: made.reason,
+            },
+            "preview",
+            { canHold: script_id !== DEMO_SCRIPT_ID }
+          );
+          return json({ error: REFUSED_LINE_WORDS, refused: true });
+        }
+        console.error(`preview TTS ${made.status} for ${playing.path}`);
+        return json({ error: `Voice generation failed (${made.status})` }, 502);
       }
       const { error: upErr } = await supabase.storage
         .from(BUCKET)

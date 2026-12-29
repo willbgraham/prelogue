@@ -1,4 +1,13 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import {
+  HELD_WORDS,
+  REFUSED_DESCRIPTION_WORDS,
+  maySend,
+  noteRefusal,
+  reasonFrom,
+  refusalKey,
+  textRefused,
+} from "../_shared/voiceRefusals.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -605,6 +614,15 @@ Deno.serve(async (req) => {
         return json({ error: "That description is too long. Keep it to 1,000 characters." }, 400);
       }
 
+      // A writer on hold sends nothing more to ElevenLabs, and a description
+      // it refused for its content is not sent again (the rules are in
+      // _shared/voiceRefusals.ts). Asked before a place in the day's count is
+      // taken. 403: one of this function's own rules, which the page shows.
+      const refusedAs = await refusalKey("voice design", description);
+      const may = await maySend(admin, user.id, refusedAs);
+      if (may === "held") return json({ error: HELD_WORDS, held: true }, 403);
+      if (may === "refused") return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true }, 403);
+
       const place = await takePlace(admin, user.id);
       if (place.refused === "writer") {
         return json(
@@ -637,6 +655,25 @@ Deno.serve(async (req) => {
       }
       if (!r.ok) {
         if (!wasRefused(r.status)) await giveBack(admin, place.id);
+        // What ElevenLabs answered (its code and words, never the description):
+        // a refusal here used to leave no trace at all.
+        const reason = reasonFrom(r.body);
+        console.error(`design-voice: no takes: ElevenLabs answered ${r.status} ${reason}`.trim());
+        if (textRefused(r.status, reason)) {
+          await noteRefusal(
+            admin,
+            {
+              text_hash: refusedAs,
+              script_id: null,
+              writer_id: user.id,
+              voice_id: "voice design",
+              chars: length,
+              reason,
+            },
+            "design"
+          );
+          return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true }, 403);
+        }
         return json({ error: refusalText(r.body, "Voice design failed") }, 400);
       }
       const takes = Array.isArray(r.body?.previews) ? (r.body.previews as Record<string, unknown>[]) : [];
@@ -667,6 +704,11 @@ Deno.serve(async (req) => {
       if (!script) return json({ error: "Script not found" }, 404);
       if (script.writer_id !== user.id && !profile?.is_admin) {
         return json({ error: "Only the script's writer can design its voices." }, 403);
+      }
+      // The script's writer on hold: nothing of theirs goes to ElevenLabs, and
+      // a save sends the description with it.
+      if ((await maySend(admin, script.writer_id, null)) === "held") {
+        return json({ error: HELD_WORDS, held: true }, 403);
       }
 
       // Per-script cap. Re-designing a role that already has a custom voice is a
@@ -703,7 +745,26 @@ Deno.serve(async (req) => {
         voice_description: label,
         generated_voice_id,
       });
-      if (!r.ok) return json({ error: refusalText(r.body, "Couldn't save the voice") }, 400);
+      if (!r.ok) {
+        const reason = reasonFrom(r.body);
+        console.error(`design-voice: voice not saved: ElevenLabs answered ${r.status} ${reason}`.trim());
+        if (textRefused(r.status, reason)) {
+          await noteRefusal(
+            admin,
+            {
+              text_hash: await refusalKey("voice design", label),
+              script_id,
+              writer_id: script.writer_id,
+              voice_id: "voice design",
+              chars: chars(label).length,
+              reason,
+            },
+            "design"
+          );
+          return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true }, 403);
+        }
+        return json({ error: refusalText(r.body, "Couldn't save the voice") }, 400);
+      }
       const voice_id = typeof r.body?.voice_id === "string" ? r.body.voice_id : "";
       if (!voice_id) return json({ error: "Couldn't save the voice" }, 400);
       const savedName = typeof r.body?.name === "string" && r.body.name ? r.body.name : name;

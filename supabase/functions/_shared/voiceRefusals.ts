@@ -16,6 +16,14 @@
 //   2. A writer whose reads have had HOLD_AT passages refused, which nobody
 //      has looked at yet, is put on hold: nothing more of theirs is sent until
 //      someone has (reviewed_at is set). The team is told the moment it happens.
+//   3. Both hold wherever a writer's words go to the provider, not only in a
+//      read: one line heard in the voice picker (preview-voice-line), the
+//      description of a voice to design (design-voice) and of a scene's music
+//      or sound (generate-scene-ambience). A refused line is the first thing a
+//      writer tries again, one voice after another, and the pages used to
+//      invite it ("choosing another voice will fix it", "Try again").
+
+import { inBackground, raiseAlert } from "./opsAlert.ts";
 
 // deno-lint-ignore no-explicit-any
 type Client = any;
@@ -42,9 +50,60 @@ export function textRefused(status: number, reason: string): boolean {
   );
 }
 
+/**
+ * What a writer on hold is told. The site says the same of a read (heldMessage
+ * in apps/web/lib/shared/voiceCues.ts); the pages that call the other three
+ * functions show the function's own words, so they are kept here.
+ */
+export const HELD_WORDS =
+  "Voicing is paused on your account. The voice service refused several passages under its content rules, and we look at them before sending it anything more. Write to hello@prelogue.studio if you need it sooner.";
+
+/** A line the provider refused. No advice to try another voice: the words were refused, not the voice. */
+export const REFUSED_LINE_WORDS =
+  "The voice service refused this line’s text under its content rules, so it can’t be voiced as written.";
+
+/** A description (of a voice, of a scene's music or sound) the provider refused. */
+export const REFUSED_DESCRIPTION_WORDS = "The voice service refused this description under its content rules.";
+
+/**
+ * The provider's code and words from an error body already parsed, read the
+ * way generate-voice-cues reads them (reasonOf there): the code and the
+ * message, nothing else. A list of validation errors can carry the submitted
+ * text back, and that is never read or logged.
+ */
+export function reasonFrom(body: unknown): string {
+  try {
+    // deno-lint-ignore no-explicit-any
+    const j = body as any;
+    const d = Array.isArray(j?.detail) ? j.detail[0] : j?.detail;
+    const code = typeof d === "string" ? d : d?.status ?? d?.code ?? d?.type ?? "";
+    const message = d && typeof d === "object" && !Array.isArray(j?.detail) ? d.message ?? "" : "";
+    return `${code} ${message}`.replace(/\s+/g, " ").trim().slice(0, 140);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The name a text that is not a script passage is remembered by: a voice's
+ * description, a scene's music. The kind is part of it, so that such a text
+ * can never stand for a line of a script (whose name is the hash its clip has).
+ */
+export async function refusalKey(kind: string, text: string): Promise<string> {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${kind}|${clean}`));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/** Where the provider was being asked when it refused: the alert says which. */
+export type RefusedIn = "read" | "preview" | "design" | "ambience";
+
 export type Refusal = {
   text_hash: string;
-  script_id: string;
+  /** Null when there is no script: a voice described before it is saved onto one. */
+  script_id: string | null;
   writer_id: string;
   voice_id: string;
   chars: number;
@@ -129,30 +188,105 @@ export async function remember(supabase: Client, refusals: Refusal[]): Promise<b
   }
 }
 
+/**
+ * Outside a read: may this text of this writer's be sent to the provider?
+ *   "held"     the writer is on hold: nothing of theirs is sent
+ *   "refused"  this very text was refused before: it is not sent again
+ * `writerId` null: nobody to hold (the public demo, which is the studio's).
+ * `hash` null: there is no text to look up, only the hold to ask about.
+ * If the memory can't be read the answer is "yes", as in a read.
+ */
+export async function maySend(
+  supabase: Client,
+  writerId: string | null,
+  hash: string | null,
+): Promise<"yes" | "held" | "refused"> {
+  if (writerId && (await unreviewedFor(supabase, writerId)) >= HOLD_AT) return "held";
+  if (hash && (await refusedBefore(supabase, [hash])).known.has(hash)) return "refused";
+  return "yes";
+}
+
+/**
+ * Outside a read, the provider has refused a text for its content: remember
+ * it and tell the team (at most one alert an hour for a writer, and one more
+ * when a hold begins). Returns whether the writer is now on hold.
+ */
+export async function noteRefusal(
+  supabase: Client,
+  refusal: Refusal,
+  where: RefusedIn,
+  opts: { canHold?: boolean } = {},
+): Promise<boolean> {
+  await remember(supabase, [refusal]);
+  // At least this one, even where the count can't be made.
+  const unreviewed = Math.max(1, await unreviewedFor(supabase, refusal.writer_id));
+  const held = opts.canHold !== false && unreviewed >= HOLD_AT;
+  const at = new Date().toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "America/New_York",
+  });
+  inBackground(
+    raiseAlert(supabase, {
+      name: `Voice content ${held ? "hold" : "refused"} ${refusal.writer_id.slice(0, 8)}`,
+      quietMinutes: 60,
+      message: refusalAlert({
+        at,
+        scriptId: refusal.script_id,
+        writerId: refusal.writer_id,
+        refusedNow: 1,
+        unreviewed,
+        held,
+        reason: refusal.reason,
+        where,
+      }),
+    }),
+  );
+  return held;
+}
+
 /** The words of the alert the team gets when passages are refused. */
 export function refusalAlert(o: {
   at: string; // the time in words, Eastern
-  scriptId: string;
+  scriptId: string | null;
   writerId: string;
   refusedNow: number;
   unreviewed: number;
   held: boolean;
   reason: string;
+  where?: RefusedIn; // a read, unless said
 }): string {
   const passages = (n: number) => `${n} passage${n === 1 ? "" : "s"}`;
+  const where = o.where ?? "read";
+  // A description is not a passage of a script, and it is kept nowhere.
+  const described = where === "design" || where === "ambience";
+  const waiting = described
+    ? `${o.unreviewed} refusal${o.unreviewed === 1 ? "" : "s"} that nobody has reviewed`
+    : `${passages(o.unreviewed)} refused that nobody has reviewed`;
   return [
-    `ElevenLabs refused to voice ${passages(o.refusedNow)} of a read: its content rules blocked the text.`,
+    {
+      read: `ElevenLabs refused to voice ${passages(o.refusedNow)} of a read: its content rules blocked the text.`,
+      preview:
+        "ElevenLabs refused to voice a line a writer asked to hear in the voice picker: its content rules blocked the text.",
+      design: "ElevenLabs refused a writer's description of a voice to design: its content rules blocked the text.",
+      ambience:
+        "ElevenLabs refused a writer's description of a scene's music or sound: its content rules blocked the text.",
+    }[where],
     "",
-    `At ${o.at} ET, script ${o.scriptId}, writer ${o.writerId}. That writer now has ${passages(o.unreviewed)} refused that nobody has reviewed.` +
+    `At ${o.at} ET, ${o.scriptId ? `script ${o.scriptId}` : "no script (the voice designer)"}, writer ${o.writerId}. That writer now has ${waiting}.` +
       (o.reason ? ` ElevenLabs said: "${o.reason}"` : ""),
     "",
     o.held
       ? `Voicing is now ON HOLD for this writer: nothing more of theirs is sent to ElevenLabs until the refusals have been reviewed (the hold starts at ${HOLD_AT}).`
       : `Voicing goes on for this writer. It stops by itself if ${HOLD_AT} of their passages are refused.`,
     "",
-    "A refused passage is remembered and never sent again, on any voice. Repeated refusals put the studio's own ElevenLabs account at risk (it warned us on Dec 28, 2026).",
+    described
+      ? "A refused description is remembered by its hash and never sent again. The description itself is kept nowhere, so it can't be read afterwards. Repeated refusals put the studio's own ElevenLabs account at risk (it warned us on Dec 28, 2026)."
+      : "A refused passage is remembered and never sent again, on any voice. Repeated refusals put the studio's own ElevenLabs account at risk (it warned us on Dec 28, 2026).",
     "",
-    "To see them (hashes and sizes; the passages themselves are in the script):",
+    described
+      ? "To see them (hashes and sizes only: a description's words are not kept):"
+      : "To see them (hashes and sizes; the passages themselves are in the script):",
     `  select * from public.voice_refusals where writer_id = '${o.writerId}' and reviewed_at is null order by refused_at;`,
     "To let this writer's voicing go on, once you have looked (the refused passages stay unvoiced):",
     `  update public.voice_refusals set reviewed_at = now() where writer_id = '${o.writerId}' and reviewed_at is null;`,
