@@ -176,8 +176,11 @@ export function OwnerUnlock({
         <>
           <p className="mt-1 text-sm text-taupe">
             Unlocking is included in your {planLabel(plan!.plan)} plan. Voicing this script costs
-            about <span className="font-medium text-ink">{estCredits} credits</span> — you have{" "}
-            {plan!.credits}.
+            about{" "}
+            <span className="font-medium text-ink">
+              {estCredits} {estCredits === 1 ? "credit" : "credits"}
+            </span>{" "}
+            — you have {plan!.credits}.
           </p>
           {error && <p className="mt-2 text-sm text-brick">{error}</p>}
           <div className="mt-3 flex flex-wrap items-center gap-4">

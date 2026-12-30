@@ -95,7 +95,10 @@ export default async function Pricing({
           </p>
           <p className="mt-2 text-taupe" data-sized-read={script.read}>
             One full read of it takes about{" "}
-            <span className="font-medium text-ink">{script.read} credits</span>. {verdict(script.read)}
+            <span className="font-medium text-ink">
+              {script.read} {script.read === 1 ? "credit" : "credits"}
+            </span>
+            . {verdict(script.read)}
           </p>
           {onPlan ? (
             <p className="mt-2 text-sm text-taupe" data-sized-plan={onPlan}>
