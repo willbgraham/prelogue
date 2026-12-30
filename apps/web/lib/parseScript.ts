@@ -264,6 +264,65 @@ export async function uploadScriptText(
   return path;
 }
 
+// ---- A different file for a script that has a read ---------------------------
+// A read can have lines and still be wrong (see lib/shared/readCheck.ts). The
+// way out is a different file for the same script: its Final Draft file, a
+// fresh PDF, or the text pasted in.
+
+/** Which kind of source a script's stored file is, by its path's ending. */
+export type ScriptSourceKind = "pdf" | "fdx" | "text";
+export function scriptSourceKind(fileUrl: string | null | undefined): ScriptSourceKind | null {
+  const path = (fileUrl ?? "").split("?")[0].toLowerCase();
+  if (path.endsWith(".fdx")) return "fdx";
+  if (path.endsWith(".txt") || path.endsWith(".fountain")) return "text";
+  if (path.endsWith(".pdf")) return "pdf";
+  return null;
+}
+
+/**
+ * Put a different file (a picked one, or pasted text) behind a script and read
+ * it into the same script: the title, details and voices stay. Throws when the
+ * file can't be stored; resolves with the read's outcome otherwise.
+ *
+ * If the new file can't be read, the script goes back to the file it had, so
+ * the read on the page and the file behind it never disagree. A scan is the
+ * exception: it is being read in the background, and what comes of it takes
+ * the read's place when it arrives.
+ */
+export async function replaceScriptSource(
+  supabase: SupabaseClient,
+  scriptId: string,
+  source: File | string,
+  onStep?: (status: string) => void
+): Promise<ParseOutcome> {
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Please sign in first.");
+  const { data: before, error: readErr } = await supabase
+    .from("scripts")
+    .select("file_url")
+    .eq("id", scriptId)
+    .single();
+  const hadFile = (before as { file_url?: string | null } | null)?.file_url;
+  if (readErr || !hadFile) throw new Error("We couldn't open this script just now. Reload the page and try again.");
+
+  onStep?.(typeof source === "string" ? "Saving your script…" : "Uploading your script…");
+  const path =
+    typeof source === "string"
+      ? await uploadScriptText(supabase, user.id, source)
+      : await uploadScriptFile(supabase, user.id, source);
+  const { error: updErr } = await supabase.from("scripts").update({ file_url: path }).eq("id", scriptId);
+  if (updErr) throw updErr;
+
+  onStep?.("Reading the screenplay…");
+  const outcome = await parseScript(supabase, scriptId);
+  if (!outcome.ok && !outcome.reading) {
+    await supabase.from("scripts").update({ file_url: hadFile }).eq("id", scriptId);
+  }
+  return outcome;
+}
+
 /** "36 MB" */
 export function megabytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;

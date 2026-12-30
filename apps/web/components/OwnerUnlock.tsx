@@ -7,6 +7,8 @@ import { getBrowserClient } from "@/lib/supabase/client";
 import { myAccount } from "@/lib/account";
 import { pricingHref } from "@/lib/checkoutReturn";
 import { refusalBody } from "@/lib/shared/voiceCues";
+import { useReadAccepted } from "@/lib/readAccepted";
+import type { ReadCheck } from "@/lib/shared/readCheck";
 import {
   PLANS_FROM,
   UNLOCK_MIN_CREDITS,
@@ -37,14 +39,21 @@ export function OwnerUnlock({
   unlocked: initialUnlocked,
   pageCount,
   spokenChars,
+  readCheck,
 }: {
   scriptId: string;
   unlocked: boolean;
   pageCount?: number | null;
   /** Characters read aloud in this script, when the page has counted them. */
   spokenChars?: number;
+  /** What the page made of the read (lib/shared/readCheck.ts), when it has looked. */
+  readCheck?: ReadCheck | null;
 }) {
   const router = useRouter();
+  // A read the check doubts, and the writer has not said is right: said here
+  // too, where the money is spent. (One writer unlocked a misread script twice.)
+  const [readAccepted] = useReadAccepted(scriptId, readCheck);
+  const readDoubted = !!readCheck && readCheck.level !== "ok" && !readAccepted;
   // Unlocked when the page says so, or when this panel has just done it. The
   // page's word counts whenever it changes: a writer back from subscribing has
   // the script unlocked for them further up the page (CheckoutReturn), and this
@@ -171,6 +180,12 @@ export function OwnerUnlock({
   return (
     <div id="owner-unlock" className="mt-8 rounded-xl border border-tan bg-ivory p-5">
       <div className="font-slab text-lg">Unlock the full read</div>
+      {readDoubted && (
+        <p className="mt-2 rounded-lg bg-brick/10 px-3 py-2 text-sm text-brick">
+          Before you unlock: this read may be missing part of your script. See the note above the
+          read, at the top of this page.
+        </p>
+      )}
 
       {active ? (
         <>

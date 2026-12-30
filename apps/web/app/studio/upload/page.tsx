@@ -251,6 +251,26 @@ export default function UploadPage() {
             </span>
           </label>
         )}
+        {!pasting && (
+          <ul className="-mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed text-muted">
+            <li>
+              <span className="font-medium text-taupe">A Final Draft file (.fdx) reads best</span>: it
+              says itself who speaks. Final Draft saves one, and Fade In, WriterDuet and Highland can
+              export one.
+            </li>
+            <li>
+              A PDF reads well when it is exported from a screenwriting app. A scan (pictures of the
+              pages) takes about five minutes and can get words wrong.
+            </li>
+            <li>
+              Written in Word or Google Docs? Pasting the text usually reads better than a PDF of it.
+            </li>
+            <li>
+              Afterwards we show what we read (pages, characters, lines of dialogue), so you can check
+              it before you unlock anything.
+            </li>
+          </ul>
+        )}
         <button
           type="button"
           onClick={() => {

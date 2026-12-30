@@ -12,6 +12,10 @@
 //            reader gave up.
 //          { script_id, action: "status" }     is a scan being read right now?
 // Returns: { success: true, mode, pages, scenes, elements, dialogue, characters, … }
+//            with read_check: whether the read looks as if the script was read
+//            properly (_shared/readCheck.ts). A read that does not is still
+//            saved and still a success: the writer's page says what was found
+//            and offers a different file, and the owner is told.
 //      or  { error: "scanned_pdf", ocr: "reading", message, pages }   a scan,
 //          handed to the scan reader; the writer is emailed when it's done
 //      or  { error: <code>, message, ours, pages?, discarded? }   (HTTP 200 —
@@ -32,6 +36,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isServiceRole } from "../_shared/serviceRole.ts";
 import { type Line, type ParseResult, linesFromItems, linesFromText, inkChars, parseLines, parseText } from "../_shared/screenplay.ts";
 import { decodeXml, readFdx } from "../_shared/fdx.ts";
+import { checkRead, readCheckLine, readCheckWords, readSummary } from "../_shared/readCheck.ts";
 import { signTicket } from "../_shared/extractTicket.ts";
 import { sendEmail } from "../_shared/sendEmail.ts";
 import { brandEmail, esc } from "../_shared/brandEmail.ts";
@@ -801,6 +806,8 @@ Deno.serve(async (req) => {
         // A Final Draft document: its paragraphs by the kind the file gives them,
         // and how many were left out (transitions, outline, empty ones).
         fdx: ext.fdx ?? null,
+        // What the read check makes of this read: its verdict, its signs and the counts behind them.
+        readCheck: parsed ? checkRead({ scenes: parsed.scenes }, pages, ext.via === "fdx" || ext.via === "text" ? ext.via : "pdf") : null,
         totalLines: lines.length,
         scenes: parsed?.scenes.length ?? 0,
         totalElements: parsed?.totalElements ?? 0,
@@ -933,6 +940,25 @@ Deno.serve(async (req) => {
       );
     }
 
+    // A read that was saved and plays can still be wrong (dialogue taken for
+    // narration, a manuscript, pages that are pictures). Judged on what was
+    // just stored, the way the writer's page judges it.
+    const check = checkRead(parsedJson, pages, ext.via === "fdx" || ext.via === "text" ? ext.via : "pdf");
+    console.log(`read check script=${script_id} via=${ext.via} mode=${parsed.mode} ${readCheckLine(check)}`);
+    // The owner hears of it the same minute; not when the read was asked for by
+    // the service itself (that is us, reading a script again), unless it is the
+    // scan reader bringing a writer's pages back.
+    const toldOfRead = check.level !== "ok" && (!isService || ext.via === "supplied");
+    if (toldOfRead) {
+      const words = readCheckWords(check);
+      alertOwner(
+        `the read looks ${check.level} (${readSummary(check.facts)})`,
+        `${check.signs.join(", ")} · read as ${ext.via}, ${parsed.mode}` +
+          `${imagePages > 0 ? ` · ${imagePages} of ${pages} pages are images` : ""} · ${readCheckLine(check)}`,
+        `Their script page says: ${words.heading}. ${words.reasons.join(" ")} It also says how to put a different file in its place.`
+      );
+    }
+
     // Things that worked but the owner should still hear about.
     if (ext.via === "inline") {
       alertOwner(
@@ -940,6 +966,8 @@ Deno.serve(async (req) => {
         "parse-script fell back to reading the PDF in one pass. This upload worked, but long or print-to-PDF scripts will fail until extract-script-text is reachable again.",
         null
       );
+    } else if (toldOfRead) {
+      // Pages that are pictures are said in the notice about the read: one upload, one notice.
     } else if (imagePages / pages > 0.25) {
       alertOwner(
         `${imagePages} of ${pages} pages are images`,
@@ -968,6 +996,8 @@ Deno.serve(async (req) => {
       character_names: topChars.map((c) => c.name),
       slices: ext.slices,
       via: ext.via,
+      // Whether the read looks right ("ok", "doubtful", "wrong") and what says not.
+      read_check: { level: check.level, signs: check.signs },
       ms: Date.now() - started,
     });
   } catch (err) {

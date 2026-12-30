@@ -11,6 +11,9 @@ import { ClipReel } from "@/components/ClipReel";
 import { AmbienceManager } from "@/components/AmbienceManager";
 import { ExportReadCard } from "@/components/ExportReadCard";
 import { RoleCasting } from "@/components/RoleCasting";
+import { ReadCheckNotice } from "@/components/ReadCheckNotice";
+import { checkRead } from "@/lib/shared/readCheck";
+import { scriptSourceKind, type ScriptSourceKind } from "@/lib/parseScript";
 import { announceReadChanged } from "@/lib/shared";
 import { spokenOf } from "@/lib/spoken";
 import type { AmbienceConfig, ParsedScript, VoiceConfig } from "@/lib/shared";
@@ -40,6 +43,7 @@ export default function CastingPage() {
   const [ambience, setAmbience] = useState<AmbienceConfig | null>(null);
   const [unlocked, setUnlocked] = useState(false);
   const [pageCount, setPageCount] = useState<number | null>(null);
+  const [source, setSource] = useState<ScriptSourceKind | null>(null);
   const [voiceNames, setVoiceNames] = useState<Record<string, string>>({});
   const [showPicker, setShowPicker] = useState(false);
   const [showDesigner, setShowDesigner] = useState(false);
@@ -50,6 +54,9 @@ export default function CastingPage() {
   // What is read aloud: the export card's time estimates and its unlock line go
   // by it (counted as the script page counts it).
   const spoken = useMemo(() => spokenOf(parsed), [parsed]);
+  // What the read holds, and whether it looks as if the file was read properly
+  // (the same note as on the script's page: lib/shared/readCheck.ts).
+  const readCheck = useMemo(() => checkRead(parsed, pageCount, source), [parsed, pageCount, source]);
 
   const load = useCallback(async () => {
     const {
@@ -61,7 +68,7 @@ export default function CastingPage() {
     }
     const { data: script } = await supabase
       .from("scripts")
-      .select("title, writer_id, voice_config, parsed_json, ambience_config, genre, full_read_unlocked, page_count")
+      .select("title, writer_id, voice_config, parsed_json, ambience_config, genre, full_read_unlocked, page_count, file_url")
       .eq("id", scriptId)
       .single();
     if (!script || script.writer_id !== user.id) {
@@ -75,6 +82,7 @@ export default function CastingPage() {
     setAmbience((script.ambience_config as AmbienceConfig) ?? null);
     setUnlocked(!!script.full_read_unlocked);
     setPageCount((script.page_count as number) ?? null);
+    setSource(scriptSourceKind(script.file_url as string | null));
     const { data: chars } = await supabase
       .from("characters")
       .select(
@@ -209,6 +217,24 @@ export default function CastingPage() {
         ← Studio
       </Link>
       <h1 className="mt-6 font-slab text-3xl">Casting · {title}</h1>
+
+      {/* What was read, and a word if it looks wrong: before any voice is chosen for it. */}
+      {spoken.lines > 0 && (
+        <div className="mt-6">
+          <ReadCheckNotice
+            scriptId={scriptId}
+            check={readCheck}
+            source={source}
+            canReplace={
+              !unlocked &&
+              Object.keys(voiceConfig?.line_settings ?? {}).length === 0 &&
+              Object.keys(ambience?.scenes ?? {}).length === 0 &&
+              characters.every((c) => c.submissions.length === 0)
+            }
+            onChanged={load}
+          />
+        </div>
+      )}
 
       {/* Script details + lines */}
       <section className="mt-8 rounded-xl border border-tan bg-ivory p-5">

@@ -20,6 +20,9 @@ import { ListenRequests } from "@/components/ListenRequests";
 import { InvitedToRead } from "@/components/InvitedToRead";
 import { WriterCTA } from "@/components/WriterCTA";
 import { UnreadableScript } from "@/components/UnreadableScript";
+import { ReadCheckNotice } from "@/components/ReadCheckNotice";
+import { checkRead } from "@/lib/shared/readCheck";
+import { scriptSourceKind } from "@/lib/parseScript";
 import { buildRows } from "@/lib/shared";
 import { spokenOf } from "@/lib/spoken";
 import { canListen } from "@/lib/listenable";
@@ -73,7 +76,7 @@ export default async function ScriptPage({
   const { data: script } = await supabase
     .from("scripts")
     .select(
-      "id, slug, title, logline, genre, visibility, listen_gated, full_read_unlocked, parsed_json, voice_config, ambience_config, writer_id, cover_image_url, synopsis, more_details, listing_status, format, page_count, age_rating, copyright_reg_number, rating_avg, rating_count"
+      "id, slug, title, logline, genre, visibility, listen_gated, full_read_unlocked, parsed_json, voice_config, ambience_config, writer_id, cover_image_url, synopsis, more_details, listing_status, format, page_count, age_rating, copyright_reg_number, rating_avg, rating_count, file_url"
     )
     .eq(scriptCol(id), id)
     .single();
@@ -239,6 +242,24 @@ export default async function ScriptPage({
     actorReads = count ?? 0;
   }
   const listenable = canListen({ unlocked: s.full_read_unlocked, isOwner, actorReads });
+  // For the writer only: what the read holds, and whether it looks as if the
+  // file was read properly (said above the read, before anything is unlocked).
+  const source = scriptSourceKind((script as { file_url?: string | null }).file_url);
+  const readCheck = isOwner && readable ? checkRead(s.parsed_json, s.page_count, source) : null;
+  // A different file can take this one's place here only while nothing is built
+  // on the read: a new read moves the lines that emotions, scene music and
+  // actors' recorded reads hang on.
+  let builtOn =
+    !!s.full_read_unlocked ||
+    Object.keys(s.voice_config?.line_settings ?? {}).length > 0 ||
+    Object.keys(s.ambience_config?.scenes ?? {}).length > 0;
+  if (readCheck && !builtOn) {
+    const { count } = await supabase
+      .from("submissions")
+      .select("id", { count: "exact", head: true })
+      .eq("script_id", s.id);
+    builtOn = (count ?? 0) > 0;
+  }
   const statusLabel = labelOf(LISTING_STATUSES, s.listing_status);
   const formatLabel = labelOf(FORMATS, s.format);
   const ageLabel = labelOf(AGE_RATINGS, s.age_rating);
@@ -366,6 +387,10 @@ export default async function ScriptPage({
             to scroll past the cast, actor sign-up and live readings to find the
             play button. */}
         <div className="mt-6">
+          {/* For the writer: what was read from their file, and a word if it looks wrong. */}
+          {readCheck && (
+            <ReadCheckNotice scriptId={s.id} check={readCheck} source={source} canReplace={!builtOn} />
+          )}
           {isOwner && !readable ? (
             // The writer gets a way forward, not the player's "hasn't been
             // parsed yet" box with nothing to press.
@@ -458,6 +483,7 @@ export default async function ScriptPage({
               unlocked={!!s.full_read_unlocked}
               pageCount={s.page_count}
               spokenChars={spokenChars}
+              readCheck={readCheck}
             />
           )}
           <OwnerPanel
