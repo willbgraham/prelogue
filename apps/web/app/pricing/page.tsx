@@ -88,7 +88,9 @@ export default async function Pricing({
           <p className="mt-2 break-words font-slab text-xl">
             {script.title ?? "Your script"}
             {script.pages ? (
-              <span className="text-base font-normal text-muted">{` · ${script.pages} pages`}</span>
+              <span className="text-base font-normal text-muted">
+                {` · ${script.pages} ${script.pages === 1 ? "page" : "pages"}`}
+              </span>
             ) : null}
           </p>
           <p className="mt-2 text-taupe" data-sized-read={script.read}>

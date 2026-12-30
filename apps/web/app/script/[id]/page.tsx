@@ -163,7 +163,11 @@ export default async function ScriptPage({
             {(lFormat || l.page_count) && (
               <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted">
                 {lFormat && <span>{lFormat}</span>}
-                {l.page_count ? <span>{l.page_count} pages</span> : null}
+                {l.page_count ? (
+                  <span>
+                    {l.page_count} {l.page_count === 1 ? "page" : "pages"}
+                  </span>
+                ) : null}
               </div>
             )}
           </div>
@@ -510,7 +514,11 @@ function ScriptFacts({
   return (
     <>
       {format && <span>{format}</span>}
-      {pages ? <span>{pages} pages</span> : null}
+      {pages ? (
+        <span>
+          {pages} {pages === 1 ? "page" : "pages"}
+        </span>
+      ) : null}
       {age && <span>Rated {age}</span>}
     </>
   );
