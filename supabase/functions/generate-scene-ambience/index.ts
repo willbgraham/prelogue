@@ -40,6 +40,27 @@ const MUSIC_MAX_MS = 180_000;
 const SFX_MIN_MS = 5_000;
 const SFX_MAX_MS = 30_000; // sound-generation hard cap
 const PROMPT_MAX = 500;
+// ElevenLabs takes at most 450 characters for a sound effect and answers
+// "text_too_long" past that. The page used to suggest and send up to 500, so an
+// ambience for a scene that opens on a long paragraph failed (seen 2026-12-31).
+// The page keeps to 450 now (apps/web/lib/ambiencePrompt.ts has the same
+// number and the same cut: keep them in step); a longer one that still arrives,
+// from a page loaded before that, is made from its first 450 and not refused.
+const SFX_PROMPT_MAX = 450;
+
+/**
+ * The first `max` characters of a clean description, ending on a whole word
+ * when one ends within the last forty; a description that fits is returned as
+ * it is. Counted by character, so a pair that makes one character is never split.
+ */
+function fitDescription(text: string, max: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  const head = chars.slice(0, max);
+  if (chars[max] === " ") return head.join("").trimEnd();
+  const lastSpace = head.lastIndexOf(" ");
+  return (lastSpace > 0 && lastSpace >= max - 40 ? head.slice(0, lastSpace) : head).join("").trimEnd();
+}
 
 // The model is always named. Both endpoints still default to a model ElevenLabs
 // is removing (music_v1 on 2027-01-31, eleven_text_to_sound_v2 on 2027-03-01),
@@ -94,6 +115,7 @@ const writerLimitWords = (now = Date.now()) =>
 const SITE_LIMIT_WORDS =
   "New music and ambience are at the site’s limit for this month. What you’ve made still plays. Write to hello@prelogue.studio if you need more.";
 const NO_COUNT_WORDS = "New music and ambience can’t be made just now. Try again in a little while.";
+const TOO_LONG_WORDS = "The sound service found this description too long. Shorten it and generate again.";
 
 // deno-lint-ignore no-explicit-any
 type Client = any;
@@ -163,12 +185,24 @@ async function giveBack(supabase: Client, id: string | null): Promise<void> {
  * repeated ones are what it warned the studio about on Dec 28, 2026. One it
  * could not answer, was too busy for, or turned away over the studio's own
  * account (its key, its credits, its bill) gives the place back: none of that
- * is the writer's doing.
+ * is the writer's doing. Nor is one it found too long: the lengths asked for
+ * here are the studio's to keep right.
  */
 function keepsPlace(status: number, reason: string): boolean {
   if (textRefused(status, reason)) return true;
+  if (lengthRefused(status, reason)) return false;
   if (status === 401 || status === 402 || /quota|credit|payment|subscription/i.test(reason)) return false;
   return status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
+}
+
+/**
+ * True when ElevenLabs refused a description for its length (a limit here is
+ * out of date). Its words on 2026-12-31: status "invalid_text_length", code
+ * "text_too_long", "Invalid text length received, expected a maximum number of
+ * 450 characters but received 500 characters."
+ */
+function lengthRefused(status: number, reason: string): boolean {
+  return (status === 400 || status === 422) && /text_too_long|invalid[ _]text[ _]length/i.test(reason);
 }
 
 const easternNow = () =>
@@ -371,7 +405,15 @@ Deno.serve(async (req) => {
       callerIsAdmin = true;
     }
 
-    const cleanPrompt = prompt.trim().replace(/\s+/g, " ");
+    const wholePrompt = prompt.trim().replace(/\s+/g, " ");
+    // An ambience is made from what ElevenLabs takes of its description. The
+    // bed's name on file and the refusal rules go by what is sent.
+    const cleanPrompt = kind === "sfx" ? fitDescription(wholePrompt, SFX_PROMPT_MAX) : wholePrompt;
+    if (cleanPrompt !== wholePrompt) {
+      console.log(
+        `ambience: a sound description of ${Array.from(wholePrompt).length} characters is made from its first ${Array.from(cleanPrompt).length}`
+      );
+    }
     const ms =
       kind === "music"
         ? Math.round(clampNum(length_ms, 60_000, MUSIC_MIN_MS, MUSIC_MAX_MS))
@@ -470,6 +512,8 @@ Deno.serve(async (req) => {
           );
           return json({ error: REFUSED_DESCRIPTION_WORDS, refused: true });
         }
+        // A 200 with the words, like the other answers the page shows as they are.
+        if (lengthRefused(made.status, reason)) return json({ error: TOO_LONG_WORDS, too_long: true });
         return json({ error: `Generation failed (${made.status})` }, 502);
       }
       // The bed is made and paid for: its place stays whatever happens next.

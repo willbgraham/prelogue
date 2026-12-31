@@ -4,6 +4,13 @@ import { useRef, useState } from "react";
 import { getBrowserClient } from "@/lib/supabase/client";
 import { DEFAULT_AMBIENCE_VOLUME } from "@/lib/shared";
 import type { AmbienceConfig, AmbienceScene, ParsedScript } from "@/lib/shared";
+import {
+  PROMPT_MAX,
+  descriptionAsMade,
+  descriptionLength,
+  descriptionTooLong,
+  templatePrompt,
+} from "@/lib/ambiencePrompt";
 
 // Generation prices (ElevenLabs credits) — shown next to Generate so the
 // writer always knows what a click costs. Music ≈ 900/min, SFX = 40/sec.
@@ -19,27 +26,8 @@ const creditsFor = (kind: "music" | "sfx", ms: number) =>
     ? Math.round((MUSIC_CREDITS_PER_MIN * ms) / 60_000)
     : Math.round((SFX_CREDITS_PER_SEC * ms) / 1000);
 
-// Prefill an editable prompt from the scene's own text.
-function templatePrompt(
-  kind: "music" | "sfx",
-  heading: string | undefined,
-  firstAction: string | undefined,
-  genre: string | undefined
-): string {
-  const h = (heading ?? "").trim();
-  const place = h
-    .replace(/^(INT\.\/EXT\.|INT\.|EXT\.)\s*/i, "")
-    .replace(/\s*[-–—].*$/, "")
-    .toLowerCase();
-  const time = h.match(/[-–—]\s*(.+)$/)?.[1]?.toLowerCase() ?? "";
-  const setting = [place || "the scene", time].filter(Boolean).join(", ");
-  const action = (firstAction ?? "").trim();
-  const text =
-    kind === "music"
-      ? `Low-volume instrumental background score for a ${(genre || "drama").toLowerCase()} scene: ${setting}. ${action} Sparse, moody, cinematic underscore, no vocals.`
-      : `Ambient sound bed, seamless loop, no music: ${setting}. ${action}`;
-  return text.replace(/\s+/g, " ").trim().slice(0, 500);
-}
+// The description each scene's box starts with, and how long one may be:
+// lib/ambiencePrompt.ts (an ambience takes fewer characters than music does).
 
 /**
  * Writer-only manager for per-scene background beds. Generation is billed to
@@ -75,7 +63,7 @@ export function AmbienceManager({
     for (const s of scenes) {
       const saved = initial?.scenes?.[String(s.index)];
       d[s.index] = saved
-        ? { kind: saved.kind, prompt: saved.prompt, lengthMs: saved.length_ms }
+        ? { kind: saved.kind, prompt: descriptionAsMade(saved.kind, saved.prompt), lengthMs: saved.length_ms }
         : { kind: "music", prompt: templatePrompt("music", s.heading, s.firstAction, genre ?? undefined), lengthMs: 60_000 };
     }
     return d;
@@ -117,6 +105,7 @@ export function AmbienceManager({
   const generate = async (idx: number) => {
     const draft = drafts[idx];
     if (!draft?.prompt.trim() || busyScene !== null) return;
+    if (descriptionTooLong(draft.kind, draft.prompt)) return;
     setBusyScene(idx);
     setErrorByScene((e) => ({ ...e, [idx]: "" }));
     try {
@@ -232,6 +221,9 @@ export function AmbienceManager({
           const draft = drafts[s.index];
           const saved = cfg.scenes[String(s.index)];
           const busy = busyScene === s.index;
+          // Longer than its kind takes: only a description written for music and
+          // then switched to ambience can be, as each box stops at its kind's limit.
+          const tooLong = descriptionTooLong(draft.kind, draft.prompt);
           return (
             <div key={s.index} className="rounded-lg border border-tan bg-elevated p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -271,7 +263,7 @@ export function AmbienceManager({
                 value={draft.prompt}
                 onChange={(e) => setDraft(s.index, { prompt: e.target.value })}
                 rows={3}
-                maxLength={500}
+                maxLength={PROMPT_MAX[draft.kind]}
                 placeholder="Describe the mood — instruments, tempo, setting sounds…"
                 className="mt-2 w-full resize-y rounded-lg border border-tan bg-ivory px-3 py-2 text-sm outline-none focus:border-brick"
               />
@@ -279,7 +271,7 @@ export function AmbienceManager({
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => generate(s.index)}
-                  disabled={busy || busyScene !== null || !draft.prompt.trim()}
+                  disabled={busy || busyScene !== null || !draft.prompt.trim() || tooLong}
                   className="rounded-lg bg-brick px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
                 >
                   {busy
@@ -303,6 +295,13 @@ export function AmbienceManager({
                   </button>
                 )}
               </div>
+              {tooLong && (
+                <p data-too-long className="mt-2 text-xs text-brick">
+                  {draft.kind === "sfx" ? "An ambience" : "A music"} description can be up to{" "}
+                  {PROMPT_MAX[draft.kind]} characters, and this one is {descriptionLength(draft.prompt)}.
+                  Shorten it to generate.
+                </p>
+              )}
               {errorByScene[s.index] && (
                 <p className="mt-2 text-xs text-brick">{errorByScene[s.index]}</p>
               )}
