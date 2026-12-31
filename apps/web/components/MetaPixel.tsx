@@ -3,14 +3,19 @@
 import { useEffect } from "react";
 import Script from "next/script";
 import { flushPendingEvents } from "@/lib/analytics";
+import { pixelScript } from "@/lib/pixelGuard";
 
 /** Meta (Facebook) pixel — ad attribution + conversion optimization. The id is
  *  a public identifier, safe in the bundle. Fires PageView on load; conversion
  *  events are fired from the relevant screens via `track()` in lib/analytics.
  *
- *  Switched off where NEXT_PUBLIC_META_PIXEL is "off" (a local run, a test
- *  build), so a test sign-up is never reported to the ad platform as a real
- *  one. Production sets nothing and loads it as before. */
+ *  A test sign-up must never be reported to the ad platform as a real one, so
+ *  the pixel is kept to the real site three ways:
+ *  - its script does nothing on a local address (lib/pixelGuard: localhost,
+ *    127.0.0.1, a machine on the local network), whatever the settings say;
+ *  - a development server (`next dev`) never renders it, at any address;
+ *  - NEXT_PUBLIC_META_PIXEL "off" switches it off for a whole build.
+ *  Production sets nothing and loads it as before. */
 export const META_PIXEL_ID = "1739384400586585";
 
 export function MetaPixel() {
@@ -21,19 +26,12 @@ export function MetaPixel() {
   }, []);
 
   if (process.env.NEXT_PUBLIC_META_PIXEL === "off") return null;
+  // Never from a development server, at whatever address it is reached.
+  if (process.env.NODE_ENV !== "production") return null;
   return (
     <>
       <Script id="meta-pixel" strategy="afterInteractive">
-        {`!function(f,b,e,v,n,t,s)
-{if(f.fbq)return;n=f.fbq=function(){n.callMethod?
-n.callMethod.apply(n,arguments):n.queue.push(arguments)};
-if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
-n.queue=[];t=b.createElement(e);t.async=!0;
-t.src=v;s=b.getElementsByTagName(e)[0];
-s.parentNode.insertBefore(t,s)}(window, document,'script',
-'https://connect.facebook.net/en_US/fbevents.js');
-fbq('init', '${META_PIXEL_ID}');
-fbq('track', 'PageView');`}
+        {pixelScript(META_PIXEL_ID)}
       </Script>
       <noscript>
         {/* eslint-disable-next-line @next/next/no-img-element */}
