@@ -7,6 +7,7 @@ import { getBrowserClient } from "@/lib/supabase/client";
 import { myAccount } from "@/lib/account";
 import { pricingHref } from "@/lib/checkoutReturn";
 import { refusalBody } from "@/lib/shared/voiceCues";
+import { planUnlocks, startScriptUnlock } from "@/lib/unlockCheckout";
 import { useReadAccepted } from "@/lib/readAccepted";
 import type { ReadCheck } from "@/lib/shared/readCheck";
 import {
@@ -14,8 +15,6 @@ import {
   UNLOCK_MIN_CREDITS,
   UNLOCK_PRICE,
   creditsForPages,
-  isActiveStatus,
-  isPlanId,
   planLabel,
   readCreditsEstimate,
   unlockCreditsForChars,
@@ -33,6 +32,10 @@ type PlanState = {
  *   • a one-time purchase, which unlocks the script and grants the credits
  *     to voice it (sized to the script; see lib/shared/plans.ts).
  * Unlocking is only access; credits are what meter the actual generation.
+ *
+ * A writer is offered one of the two, never both. With a plan that unlocks, the
+ * one-time purchase is not on the card: a subscriber who saw both paid the
+ * one-time price on top of their plan (lib/unlockCheckout.ts).
  */
 export function OwnerUnlock({
   scriptId,
@@ -63,6 +66,10 @@ export function OwnerUnlock({
   const [busy, setBusy] = useState<null | "plan" | "once">(null);
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanState>(null);
+  // The one-time button was pressed and a plan turned up: say that nothing was charged.
+  const [planFound, setPlanFound] = useState(false);
+  // The plan's button was pressed and the server found no plan that unlocks.
+  const [planRefused, setPlanRefused] = useState(false);
 
   // Purchase is reported server-side now (stripe-webhook → Conversions API):
   // the browser fire only worked if the buyer landed back here with
@@ -97,7 +104,8 @@ export function OwnerUnlock({
     );
   }
 
-  const active = !!plan && isActiveStatus(plan.status) && isPlanId(plan.plan);
+  // On a plan that unlocks (the server's own test), unless the server has just said otherwise.
+  const active = !!plan && planUnlocks(plan.plan, plan.status) && !planRefused;
   // What this script takes to voice, and what the one-time unlock includes for
   // it. From the script itself when we have it; pages are a poor guide (a
   // script that is mostly description needs twice what its page count says).
@@ -121,6 +129,9 @@ export function OwnerUnlock({
     // with the answer inside it.
     const said = (data as Record<string, unknown> | null) ?? (error ? await refusalBody(error) : null);
     if (error || said?.error) {
+      // No plan that unlocks, says the server (it has ended, or its payment is late). Stop
+      // offering the plan's button, so the one-time unlock the message names is there to press.
+      if (said?.error === "no_active_plan") setPlanRefused(true);
       setError(
         said?.error === "no_active_plan"
           ? "No active plan — subscribe or use a one-time unlock."
@@ -143,37 +154,37 @@ export function OwnerUnlock({
   async function unlockOnce() {
     setBusy("once");
     setError(null);
-    const origin = window.location.origin;
-    const { data, error } = await getBrowserClient().functions.invoke("create-checkout-session", {
-      body: {
-        script_id: scriptId,
-        success_url: `${origin}/script/${scriptId}?unlocked=1`,
-        cancel_url: `${origin}/script/${scriptId}`,
-      },
+    // The account is read again here, on the press: this button is also what the card shows
+    // before it has heard about a plan, and when it could not ask (lib/unlockCheckout.ts).
+    const started = await startScriptUnlock(getBrowserClient(), {
+      scriptId,
+      origin: window.location.origin,
+      planRefused,
     });
-    if (error || data?.error || !data?.url) {
-      setError(data?.error ?? error?.message ?? "Couldn't start checkout.");
+    if (started.kind === "has-plan") {
+      // Their plan includes this. No payment was started: the card becomes the plan's.
+      setPlan({ plan: started.plan, status: started.status, credits: started.credits });
+      setPlanFound(true);
       setBusy(null);
       return;
     }
-    window.location.href = data.url;
+    if (started.kind === "error") {
+      setError(started.message);
+      setBusy(null);
+      return;
+    }
+    window.location.href = started.href;
   }
 
+  // The one-time purchase: only on the card of a writer with no plan that unlocks.
   const onceButton = (
     <button
+      data-unlock-once
       onClick={unlockOnce}
       disabled={!!busy}
-      className={
-        active
-          ? "text-sm font-medium text-taupe underline decoration-tan underline-offset-4 hover:text-brick disabled:opacity-60"
-          : "rounded-lg bg-brick px-5 py-2.5 font-medium text-white disabled:opacity-60"
-      }
+      className="rounded-lg bg-brick px-5 py-2.5 font-medium text-white disabled:opacity-60"
     >
-      {busy === "once"
-        ? "Starting checkout…"
-        : active
-          ? `or pay ${UNLOCK_PRICE} once`
-          : `Unlock full read · ${UNLOCK_PRICE}`}
+      {busy === "once" ? "Starting checkout…" : `Unlock full read · ${UNLOCK_PRICE}`}
     </button>
   );
 
@@ -189,6 +200,11 @@ export function OwnerUnlock({
 
       {active ? (
         <>
+          {planFound && (
+            <p data-plan-found className="mt-2 rounded-lg bg-forest/10 px-3 py-2 text-sm text-forest">
+              No payment was started. Your plan already includes unlocking this script.
+            </p>
+          )}
           <p className="mt-1 text-sm text-taupe">
             Unlocking is included in your {planLabel(plan!.plan)} plan. Voicing this script costs
             about{" "}
@@ -200,13 +216,13 @@ export function OwnerUnlock({
           {error && <p className="mt-2 text-sm text-brick">{error}</p>}
           <div className="mt-3 flex flex-wrap items-center gap-4">
             <button
+              data-unlock-plan
               onClick={unlockWithPlan}
               disabled={!!busy}
               className="rounded-lg bg-brick px-5 py-2.5 font-medium text-white disabled:opacity-60"
             >
               {busy === "plan" ? "Unlocking…" : "Unlock with your plan"}
             </button>
-            {onceButton}
           </div>
         </>
       ) : (

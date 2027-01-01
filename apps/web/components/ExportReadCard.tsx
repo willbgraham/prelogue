@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getBrowserClient } from "@/lib/supabase/client";
+import { myAccount } from "@/lib/account";
+import { planUnlocks } from "@/lib/unlockCheckout";
 import {
   audioExportSeconds,
   readSeconds,
@@ -10,7 +12,7 @@ import {
   videoExportSeconds,
   videoFits,
 } from "@/lib/exportEstimate";
-import { UNLOCK_PRICE, readCreditsEstimate, unlockCreditsForChars } from "@/lib/shared/plans";
+import { UNLOCK_PRICE, planLabel, readCreditsEstimate, unlockCreditsForChars } from "@/lib/shared/plans";
 import {
   READ_CHANGED_EVENT,
   readVoiceNeed,
@@ -204,6 +206,9 @@ export function ExportReadCard({
     audio: false,
   });
   const [error, setError] = useState<string | null>(null);
+  // The writer's plan, when it is one that unlocks: a locked script is then not said to cost
+  // the one-time price (null: no such plan, or not heard yet).
+  const [planName, setPlanName] = useState<string | null>(null);
   // What the read still needs before every line is voiced (null: not asked yet,
   // or the server couldn't say). Shown beside the buttons, so its credit figure
   // is one the writer has seen before anything is spent.
@@ -239,6 +244,19 @@ export function ExportReadCard({
     videoEstimate != null
       ? videoEstimate > LONG_EXPORT_SECONDS
       : (pageCount ?? 0) > LONG_RENDER_PAGES;
+
+  useEffect(() => {
+    if (unlocked) return;
+    let alive = true;
+    myAccount(supabase)
+      .then((me) => {
+        if (alive && me && planUnlocks(me.plan, me.plan_status)) setPlanName(planLabel(me.plan));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [unlocked, supabase]);
 
   const refresh = useCallback(async () => {
     const { data } = await supabase.functions.invoke("export-read", {
@@ -469,14 +487,23 @@ export function ExportReadCard({
         </p>
       </div>
 
-      {!unlocked && (
-        <p className="mt-3 text-sm text-muted">
-          {`MP4 and MP3 downloads come with the full read — one payment of ${UNLOCK_PRICE} for this script`}
-          {unlockCoversRead
-            ? " unlocks all of it."
-            : " unlocks it, though a script this long also needs a credit top-up to voice in full."}
-        </p>
-      )}
+      {!unlocked &&
+        (planName ? (
+          // Their plan includes unlocking: the one-time price is not their way in.
+          <p data-export-locked="plan" className="mt-3 text-sm text-muted">
+            {`MP4 and MP3 downloads come with the full read, and unlocking it is included in your ${planName} plan.`}{" "}
+            <Link href={`/script/${scriptId}#owner-unlock`} className="text-brick hover:underline">
+              Unlock it with your plan →
+            </Link>
+          </p>
+        ) : (
+          <p data-export-locked="once" className="mt-3 text-sm text-muted">
+            {`MP4 and MP3 downloads come with the full read — one payment of ${UNLOCK_PRICE} for this script`}
+            {unlockCoversRead
+              ? " unlocks all of it."
+              : " unlocks it, though a script this long also needs a credit top-up to voice in full."}
+          </p>
+        ))}
 
       {unlocked && (
         <div className="mt-4 space-y-4 text-sm">
