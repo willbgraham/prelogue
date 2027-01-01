@@ -157,13 +157,13 @@ export default async function Home() {
               <div className="flex items-center justify-between rounded-lg border border-tan bg-elevated px-3 py-1.5">
                 <span className="font-bold text-ink">VERA</span>
                 <span>
-                  Read by Ceecee <span className="text-brick">★</span>
+                  Take by Ceecee
                 </span>
               </div>
               <div className="flex items-center justify-between rounded-lg border border-tan bg-elevated px-3 py-1.5">
                 <span className="font-bold text-ink">DANNY</span>
                 <span>
-                  Read by hlamode <span className="text-brick">★</span>
+                  Takes by hlamode
                 </span>
               </div>
             </div>

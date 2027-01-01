@@ -6,8 +6,9 @@ import { VOICE_COUNT } from "@/lib/shared/plans";
 
 /**
  * The homepage hero artifact: a page of the real demo scene typing itself out,
- * with margin notes pinned to the lines that show off a feature — a real
- * actor's take, the AI voice library, a per-line [emotion]. It performs the
+ * with margin notes pinned to the lines that show off a feature — the AI voice
+ * library, a voice of its own for every role, a per-line [emotion]. Every role
+ * in the demo is read by an AI voice. It performs the
  * product instead of describing it. Types once (no loop); respects
  * prefers-reduced-motion by rendering the finished page.
  */
@@ -24,7 +25,7 @@ const LINES: DemoLine[] = [
     kind: "cue",
     who: "VERA",
     text: "Mm. And people in hell want ice water.",
-    note: "Read by Ceecee - a real actor",
+    note: "Her own voice - swap it in a click",
   },
   {
     kind: "cue",
